@@ -29,6 +29,10 @@ use passbundle_core::store::{Settings, Store};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+#[path = "support/losing_proxy.rs"]
+mod losing_proxy;
+use losing_proxy::{Lose, LosingProxy};
+
 fn vectors() -> Value {
     serde_json::from_str(include_str!("vectors/core-v1.json")).unwrap()
 }
@@ -729,6 +733,60 @@ fn importing_again_brings_in_nothing_twice() {
         "f0000000-0000-4000-8000-000000000001"
     );
     assert_eq!(last["folderRelationships"][0]["value"], 0);
+}
+
+/// An answer lost, and the sync after it too: importing again syncs before
+/// it compares, so the logins that arrived, and the "Check these" folder,
+/// aren't saved again. While it can't sync, it sends nothing.
+#[test]
+fn importing_again_after_a_lost_answer_brings_in_nothing_twice() {
+    for lost in ["/api/folders", "/api/ciphers/import"] {
+        let fixture = computer(Platform::Linux);
+        let (url, sent) = stand_in(json!([]));
+        let proxy = LosingProxy::to(&url);
+        let sample = Sample::new(&proxy.url, json!([]));
+        let mut app = sample.unlocked();
+        let chosen = chosen_by_rules(&app, &fixture);
+        let keys = TestKeys::default();
+        let import = |app: &mut App| {
+            app.import_from_browsers(&fixture.home, &keys, &chosen, &no_passwords())
+        };
+        // Its own sync goes through, and the next one doesn't: the one
+        // after the import, or, when making the folder failed, the one
+        // before the next try.
+        proxy.lose("/api/sync", Lose::Nothing);
+        proxy.lose(lost, Lose::Answer);
+        proxy.lose("/api/sync", Lose::Request);
+        assert!(import(&mut app).is_err());
+        if proxy.lost_all() {
+            proxy.lose("/api/sync", Lose::Request);
+        }
+        let tries = imports(&sent).len();
+        assert!(import(&mut app).is_err());
+        assert!(proxy.lost_all());
+        assert_eq!(imports(&sent).len(), tries);
+
+        import(&mut app).unwrap();
+        let vault = app.vault().unwrap();
+        let mut new: Vec<&str> = vault
+            .items
+            .iter()
+            .filter(|i| i.id.starts_with("c0000000"))
+            .map(|i| i.name.as_str())
+            .collect();
+        new.sort_unstable();
+        assert_eq!(
+            new,
+            [
+                "backup.example.test",
+                "crm.example.test",
+                "wiki.example.test"
+            ],
+            "{lost}"
+        );
+        let check = |name: &&String| name.starts_with("Check these");
+        assert_eq!(vault.folders.values().filter(check).count(), 1, "{lost}");
+    }
 }
 
 #[test]

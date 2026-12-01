@@ -73,7 +73,8 @@ fn signing_in(answer: Value) -> impl Fn(&str, &str) -> Option<(u16, Value)> {
 /// Every path server.rs asks for, as its parts, with `{}` for what it fills
 /// in, read from its code.
 fn paths() -> BTreeSet<Vec<String>> {
-    let code = include_str!("../src/server.rs");
+    // Windows' git gives the source Windows' line endings.
+    let code = include_str!("../src/server.rs").replace("\r\n", "\n");
     let (code, _) = code.split_once("\n#[cfg(test)]\nmod tests {").unwrap();
     code.lines()
         .filter(|line| !line.trim_start().starts_with("//"))

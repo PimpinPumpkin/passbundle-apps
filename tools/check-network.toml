@@ -166,6 +166,10 @@ why = "Tests against a real server on this computer: what another device, a Send
 uses = ["ureq"]
 why = "Tests: uploads a file to the test's server as the other apps do."
 
+["core/tests/support/losing_proxy.rs"]
+uses = ["std::net::TcpListener", "std::net::TcpStream"]
+why = "Tests of imports: a proxy on this computer, between the core and a stand-in or test server on it, that loses the answers or requests a test says."
+
 ["core/tests/support/stand_in.rs"]
 uses = ["tiny_http"]
 why = "Tests: a stand-in for the server, on this computer."
