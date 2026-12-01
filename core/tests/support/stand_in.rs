@@ -112,6 +112,16 @@ pub fn stand_in_with(
     refuse: Vec<(&'static str, &'static str)>,
     archived: &[&str],
 ) -> (String, Asked) {
+    stand_in_answering(refuse, archived, |_, _| None)
+}
+
+/// `stand_in_with`, asking `answer` first: a status and body for a method
+/// and path, or None to answer as it would have.
+pub fn stand_in_answering(
+    refuse: Vec<(&'static str, &'static str)>,
+    archived: &[&str],
+    answer: impl Fn(&str, &str) -> Option<(u16, Value)> + Send + 'static,
+) -> (String, Asked) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.server_addr().to_ip().unwrap());
     let asked: Asked = Arc::new(Mutex::new(Vec::new()));
@@ -146,6 +156,10 @@ pub fn stand_in_with(
                         tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
                     )
             };
+            if let Some((status, body)) = answer(&method, &path) {
+                let _ = request.respond(json(status, body.to_string()));
+                continue;
+            }
             if let Some((_, words)) = refuse.iter().find(|(p, _)| path.starts_with(p)) {
                 let _ = request.respond(json(400, json!({ "message": words }).to_string()));
                 continue;

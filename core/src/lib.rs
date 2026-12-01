@@ -30,6 +30,7 @@ pub mod kdf;
 pub mod lock_policy;
 pub mod managed;
 pub mod matching;
+pub mod net;
 pub mod new_device;
 pub mod passkey;
 pub mod pin;

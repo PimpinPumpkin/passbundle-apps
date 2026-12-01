@@ -202,6 +202,7 @@ jobs:
               echo "$program was built with the core's test hooks." >&2
               exit 1
             fi
+            tools/check-recorder.sh without "$program"
           done
           # The program says this version (its version resource).
           product=$(powershell -NoProfile -Command "(Get-Item '$dir/passbundle.exe').VersionInfo.ProductVersion" | tr -d '\r')

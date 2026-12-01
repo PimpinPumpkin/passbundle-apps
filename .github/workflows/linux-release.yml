@@ -249,6 +249,7 @@ jobs:
               echo "$program was built with the core's test hooks." >&2
               exit 1
             fi
+            tools/check-recorder.sh without "$program"
           done
           # Its version, and every program and library in it, for this chip.
           test "$(jq -r .version "$dir/data/flutter_assets/version.json")" = "$VERSION"

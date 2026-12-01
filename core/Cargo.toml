@@ -25,6 +25,9 @@ test-trust = []
 # (.github/workflows/macos-release.yml checks): a release reads neither.
 # With it, the app's tests can point the core at made-up browser profiles
 # (src/browser_import.rs, the browsers crate's fixtures), never the real ones.
+# And every HTTP client is made over the network recorder
+# (src/net/recorder.rs), which can write down and refuse what they'd reach;
+# tools/check-recorder.sh checks that builds without this don't have it.
 test-hooks = ["passbundle-browsers/fixtures"]
 
 # Signs in, prints what it reads, and saves an item: the e2e suite checks the
@@ -71,7 +74,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
-ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+# The core uses it only in src/net.rs. Exactly this version: the test builds' recorder
+# (src/net/recorder.rs) is made of its resolver, connector, and transport,
+# which ureq says may change in any minor release (ureq::unversioned). A newer
+# one could also look up or connect somewhere the recorder doesn't see, so
+# take one only with tests/network.rs and tests/network_proxy.rs passing,
+# after reading what changed in its agent.rs, pool.rs, run.rs, and transport/.
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["derive"] }
 # Zips, read in memory: 1Password's .1pux export (src/import/one_password.rs)
