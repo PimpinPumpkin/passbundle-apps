@@ -120,8 +120,13 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = "0.9"
 
-# The server an MDM profile sets (src/managed.rs), as the agent reads it.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Copying a secret for this Mac only, which arboard can't (src/clipboard.rs):
+# what arboard already brings in.
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString"] }
+# The server an MDM profile sets (src/managed.rs), as the agent reads it.
 plist = "1"
 
 # Windows: also its WebAuthn API, for security keys at sign-in
