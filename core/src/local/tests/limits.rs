@@ -324,10 +324,14 @@ fn a_list_of_files_that_cant_be_right_is_no_list_and_the_items_still_open() {
         "9007199254740991.4",
         "18446744073709551681",
     ] {
-        // (Two aren't JSON, which is damage.)
-        if !matches!(length, "+65" | "065") {
-            assert_eq!(listed_in(&one(length), 65), None, "{length}");
-        }
+        // Two of them aren't JSON at all, so the body isn't either.
+        let wanted = match length {
+            "+65" | "065" => Err(FileError::Damaged),
+            _ => Ok(None),
+        };
+        let file = with_body_text(&body_with("[{}]", &one(length), ""), 65);
+        let opened = open_with_key(&file, &user_key).map(|opened| placed(&opened));
+        assert_eq!(opened, wanted, "{length}");
     }
     // They must add up to the header's, and never wrap around to it.
     for wrong in [0, 64, 66, 81] {
@@ -640,8 +644,7 @@ fn a_number_is_digits_only_up_to_the_most() {
 #[test]
 fn the_smallest_body_opens() {
     let (user_key, _, _) = small();
-    // Two blocks: the shortest a body can be, since `{"ciphers":[]}` is
-    // one byte short of one, and padding fills it.
+    // One block, the least there can be: its JSON, and padding.
     let file = with_body_text(r#"{"ciphers":[]}"#, 0);
     let mut checked = read(&file).unwrap();
     assert_eq!(checked.header().body_length, LEAST_ENCRYPTED);
