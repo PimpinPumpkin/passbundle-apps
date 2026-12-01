@@ -820,6 +820,54 @@ fn a_file_that_ends_early_or_cant_be_read_says_so() {
     }
 }
 
+/// Each length is checked against the file's before anything after it is
+/// read, so a short file is refused from how long it is.
+#[test]
+fn a_short_file_is_refused_before_the_rest_of_it_is_read() {
+    let file = b64(&vectors()["saves"]["save4"]["file"]);
+    let (_, header, _) = small();
+    let body_at = START + header.len() + CHECKSUM + MAC;
+    for (cut, most) in [
+        // Only the signature.
+        (8, 8),
+        (15, 8),
+        // Only the signature, the version, and the header's length.
+        (START, START),
+        (START + 1, START),
+        (body_at - 1, START),
+        // Everything before the body, and none of it.
+        (body_at, body_at),
+        (body_at + 1, body_at),
+        (file.len() - 1, body_at),
+    ] {
+        let mut source = Sparse {
+            start: file[..cut].to_vec(),
+            length: cut as u64,
+            at: 0,
+            read: Cell::new(0),
+        };
+        let refused = Checked::read(&mut source).err();
+        assert_eq!(refused, Some(FileError::NotWhole), "cut to {cut}");
+        assert!(
+            source.read.get() <= most as u64,
+            "cut to {cut}, {} bytes were read",
+            source.read.get()
+        );
+    }
+    // Nor is any of one too short for the signature.
+    for cut in 0..8 {
+        let mut source = Sparse {
+            start: file[..cut].to_vec(),
+            length: cut as u64,
+            at: 0,
+            read: Cell::new(0),
+        };
+        let refused = Checked::read(&mut source).err();
+        assert_eq!(refused, Some(FileError::NotAVault), "cut to {cut}");
+        assert_eq!(source.read.get(), 0, "cut to {cut}");
+    }
+}
+
 // Memory.
 
 #[test]

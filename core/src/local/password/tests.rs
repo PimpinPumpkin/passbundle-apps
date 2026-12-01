@@ -29,12 +29,14 @@ fn every_char() -> impl Iterator<Item = char> {
 /// A locked crate's files, where cargo unpacked them to build this: its
 /// registry, in cargo's folder.
 fn unpacked(name: &str) -> PathBuf {
-    let version = include_str!("../../../Cargo.lock")
-        .split("[[package]]")
-        .find(|package| package.contains(&format!("\nname = \"{name}\"\n")))
-        .and_then(|package| package.lines().find(|l| l.starts_with("version = ")))
-        .and_then(|line| line.split('"').nth(1))
-        .expect("the crate is in Cargo.lock");
+    // By line, since a checkout on Windows may end them with CRLF.
+    let mut lock = include_str!("../../../Cargo.lock").lines();
+    let named = format!("name = \"{name}\"");
+    let version = lock
+        .find(|line| *line == named)
+        .and_then(|_| lock.next())
+        .and_then(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+        .expect("the crate and its version are in Cargo.lock");
     let cargo = std::env::var_os("CARGO_HOME").map_or_else(
         || dirs::home_dir().expect("a home folder").join(".cargo"),
         PathBuf::from,
