@@ -296,7 +296,7 @@ fn failed(e: Error) -> Value {
     json!({
         "ok": false,
         "error": e.to_string(),
-        "signedOut": e == Error::SignedOut,
+        "signedOut": e.signed_out(),
         // This device couldn't reach the server: the screens say they show
         // the copy kept here, and that a change waits for the connection.
         "offline": e.offline(),
@@ -2907,7 +2907,8 @@ pub unsafe extern "C" fn pb_import_read(
 /// Saves the file read last (`pb_import_read`) where the person chose:
 /// `to` "personal", or "folder:" and a shared folder's id. Then syncs.
 /// `{ok, added, synced}`; or the words to show, with how many the server
-/// took before it refused (`saved`): saving again sends only the rest.
+/// has (`saved`) and how many are left (`left`), which saving again sends,
+/// or whether only a sync can say which those are (`unsure`).
 ///
 /// # Safety
 /// Every pointer is null or a NUL-terminated UTF-8 string, valid for the call.
@@ -2923,8 +2924,12 @@ pub unsafe extern "C" fn pb_import_save(account: *const c_char, to: *const c_cha
         match app.save_import(&destination) {
             Ok(saved) => json!({ "ok": true, "added": saved.added, "synced": saved.synced }),
             Err(e) => {
+                let unsure = matches!(e, Error::ImportUnsure { .. });
                 let mut answer = failed(e);
-                answer["saved"] = json!(app.pending_import().map_or(0, |p| p.saved));
+                let pending = app.pending_import();
+                answer["saved"] = json!(pending.map_or(0, |p| p.saved));
+                answer["left"] = json!(pending.map_or(0, |p| p.items.len() - p.saved));
+                answer["unsure"] = json!(unsure);
                 answer
             }
         }
