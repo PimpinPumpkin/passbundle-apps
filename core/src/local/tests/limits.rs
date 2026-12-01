@@ -240,6 +240,15 @@ fn json_nests_as_deep_as_serde_json_takes() {
         let opened = open_with_key(&with_body_text(&text, 0), &user_key);
         assert_eq!(opened.err(), refused, "opening, {depth} deep");
     }
+    // A string that ends in an escaped backslash ends there, so what's
+    // after it still counts.
+    for slashes in [r#""\\""#, r#""\\\\""#, r#""\\\"""#] {
+        let inside = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let after = |depth| format!(r#","slashes":{slashes},"deep":{}"#, inside(depth));
+        assert!(body(&body_with("[]", "[]", &after(126))).is_ok());
+        let deeper = body(&body_with("[]", "[]", &after(127)));
+        assert_eq!(deeper.unwrap_err(), FileError::TooLarge, "{slashes}");
+    }
     // Brackets in strings don't nest, nor do ones beside each other.
     let flat = format!(
         r#","flat":["{}\"[[",{}0]"#,
@@ -1096,11 +1105,15 @@ fn a_backup_is_written_only_with_every_attachment_whole() {
         let opened = checked.open_with_key(&user_key).unwrap();
         let mut attachment = Some(attachment.map(Cursor::new));
         let mut out = Vec::new();
-        write_backup(&mut checked, &opened, &mut out, |given| {
+        let result = write_backup(&mut checked, &opened, &mut out, |given| {
             assert_eq!(given, AttachmentId::new(id).unwrap());
             attachment.take().unwrap()
-        })
-        .map(|()| out.len() - file.len())
+        });
+        // With anything wrong with the list, nothing is written at all.
+        if attachment.is_some() && result.is_err() {
+            assert!(out.is_empty());
+        }
+        result.map(|()| out.len() - file.len())
     };
     let list = format!(r#"[{{"id":"{id}","length":65}}]"#);
     assert_eq!(backup(&list, 65, Ok(vec![2; 65])), Ok(65));
@@ -1157,7 +1170,7 @@ fn a_new_password_changes_only_whats_under_the_key() {
     // numbers in any form, fields given twice, and their order.
     let escaped = b.replacen("2.", "\\u0032.", 1).replace('/', "\\/");
     let text = format!(
-        "{{ \"z\" : [1.0, 1e5, -0, 12345678901234567890123, 1.10],\r\n\t\"a\":\"2.0\", \
+        "{{ \"slashes\":[\"\\\\\",\"\\\\\\\\\",\"\\\\\\\"\"], \"z\" : [1.0, 1e5, -0, 12345678901234567890123, 1.10],\r\n\t\"a\":\"2.0\", \
          \"a\":\"\\u0041\\ud83d\\ude00 \\ud800 \\\"\", \"b\":\"{a}\", \"c\":\"{escaped}\", \
          \"ciphers\":[{{\"deep\":[[{{\"x\":\"{c}\"}}]],\"k\":null}}], \"files\":[],\
          \"notes\":[\"\",\"2.\",\"2\",\"2.5 miles\",\"3.a|b\",\"a | 2.b\",\"\\\\\"] }} \n"
