@@ -354,9 +354,15 @@ fn a_list_of_files_that_cant_be_right_is_no_list_and_the_items_still_open() {
     assert_eq!(listed_in(&two(MOST_NUMBER - 14, 81), 65), None);
     let most = MOST_NUMBER - 14;
     assert!(is_encrypted_length(most));
-    // 2^64 / (2^53 - 15) of these is past what 64 bits hold.
-    let many = vec![format!(r#"{{"id":"{id}","length":{most}}}"#); 2_050].join(",");
-    assert_eq!(listed_in(&format!("[{many}]"), 65), None);
+    // 2,048 of these are 30,720 short of 2^64, so with one more, of 30,785,
+    // they'd wrap around to exactly 65.
+    let last = 30_785;
+    assert!(is_encrypted_length(last));
+    let wrapped = (0..2_048).fold(last, |sum: u64, _| sum.wrapping_add(most));
+    assert_eq!(wrapped, 65);
+    let many = vec![format!(r#"{{"id":"{id}","length":{most}}}"#); 2_048].join(",");
+    let many = format!(r#"[{many},{{"id":"{id}","length":{last}}}]"#);
+    assert_eq!(listed_in(&many, 65), None);
 
     // Given twice, missing, or not what it should be.
     for list in [
