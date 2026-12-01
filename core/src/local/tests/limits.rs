@@ -333,6 +333,17 @@ fn a_list_of_files_that_cant_be_right_is_no_list_and_the_items_still_open() {
         let opened = open_with_key(&file, &user_key).map(|opened| placed(&opened));
         assert_eq!(opened, wanted, "{length}");
     }
+    // Where they add up to just what the header says, only what each may be
+    // refuses them: at least 65, and whole blocks.
+    for length in [0, 1, 17, 33, 49, 64, 66, 80, 82, 96] {
+        assert!(!is_encrypted_length(length));
+        let listed = listed_in(&one(&length.to_string()), length);
+        assert_eq!(listed, None, "{length}");
+    }
+    for length in [65, 81, 97] {
+        let found = listed_in(&one(&length.to_string()), length);
+        assert_eq!(found, listed(right, length), "{length}");
+    }
     // They must add up to the header's, and never wrap around to it.
     for wrong in [0, 64, 66, 81] {
         assert_eq!(listed_in(&one("65"), wrong), None, "{wrong}");
