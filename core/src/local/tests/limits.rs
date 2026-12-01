@@ -270,7 +270,7 @@ fn a_body_has_to_be_json_with_one_list_of_items() {
         r#"{"ciphers":{}}"#,
         r#"{"ciphers":null}"#,
         r#"{"ciphers":[],"ciphers":[]}"#,
-        r#"{"ciphers":[],"ciphers":[]}"#,
+        r#"{"ciphers":[],"\u0063iphers":[]}"#,
         r#"{"ciphers":[]"#,
         r#"{"ciphers":[]}}"#,
         r#"{"ciphers":[]}{}"#,
@@ -380,7 +380,7 @@ fn a_list_of_files_that_cant_be_right_is_no_list_and_the_items_still_open() {
         "[null]".to_owned(),
         format!(r#"[{{"id":"{id}"}}]"#),
         format!(r#"[{{"id":"{id}","length":65,"length":65}}]"#),
-        format!(r#"[{{"id":"{id}","length":65,"length":65}}]"#),
+        format!(r#"[{{"id":"{id}","length":65,"l\u0065ngth":65}}]"#),
         r#"[],"files":[]"#.to_owned(),
     ] {
         assert_eq!(listed_in(&list, 65), None, "{list}");
@@ -419,9 +419,11 @@ fn a_headers_fields_are_checked_as_written_and_in_order() {
     let passes = r#""kdfIterations":3"#;
 
     // Names say what they say, escaped or not, so one given twice is too.
-    let twice = format!(r#"{passes},"kdfIterations":3"#);
+    let twice = format!(r#"{passes},"kdf\u0049terations":3"#);
+    assert!(twice.contains(r"\u0049"), "it's escaped: {twice}");
     assert_eq!(changed(passes, &twice), Some(FileError::Damaged));
-    let escaped = r#""kdfIterations":3"#;
+    let escaped = r#""kdf\u0049terations":3"#;
+    assert_ne!(escaped, passes);
     assert_eq!(changed(passes, escaped), None);
 
     // A field it doesn't know, whatever's in it, is a newer app's. That
