@@ -474,6 +474,16 @@ fn a_header_is_one_json_object_and_nothing_else() {
     let mut not_utf8 = header.clone().into_bytes();
     not_utf8[12] = 0xff;
     assert_eq!(refused(&not_utf8), Some(FileError::Damaged));
+    // Never replaced to read it, even where what it's replaced with would
+    // be a field of a newer app's.
+    for unknown in [&b",\"keyF\xffile\":1}"[..], b",\"keyFile\":\"\xff\"}"] {
+        let mut header = header.clone().into_bytes();
+        assert_eq!(header.pop(), Some(b'}'));
+        header.extend_from_slice(unknown);
+        assert_eq!(refused(&header), Some(FileError::Damaged));
+        let utf8 = String::from_utf8_lossy(&header);
+        assert_eq!(refused(utf8.as_bytes()), Some(FileError::NewerApp));
+    }
 
     // JSON's own whitespace is fine, and no other.
     let spaced = header
