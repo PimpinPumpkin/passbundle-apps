@@ -1203,6 +1203,17 @@ fn a_new_password_changes_only_whats_under_the_key() {
     assert_eq!(*put_back, text);
     assert_eq!(found, ["a", "b", "c"]);
 
+    // Nor is a value missed after a string that ends in an escaped
+    // backslash. It would be left under a key that's gone.
+    for slashes in [r#"\\"#, r#"\\\\"#, r#"\\\""#] {
+        let after = format!(r#"{{"ciphers":[],"files":[],"s":"{slashes}","v":"{a}"}}"#);
+        let (changed, after) = vault.change_password(&body(&after).unwrap(), &new).unwrap();
+        let after: Value = serde_json::from_str(after.text()).unwrap();
+        let value = EncString::parse(super::text(&after["v"])).unwrap();
+        let opened = value.decrypt_string(changed.user_key()).unwrap();
+        assert_eq!(&*opened, "a", "{slashes}");
+    }
+
     // A name that's a type 2 string is under the key too.
     let named = format!(r#"{{"ciphers":[],"files":[],"later":{{"{a}":1}}}}"#);
     let (changed, after) = vault.change_password(&body(&named).unwrap(), &new).unwrap();
