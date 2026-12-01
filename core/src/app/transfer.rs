@@ -8,10 +8,12 @@
 //!   export" policy refuses it, where a server offers that policy.
 //! - **Importing reads first and saves later:** `read_import` reads and sorts
 //!   the file and keeps what it found here, in memory, for the person to see;
-//!   `save_import` encrypts it with the keys of where it goes and sends it.
+//!   `save_import` encrypts it with the keys of where it goes and sends it,
+//!   never twice (import/sending.rs).
 //!   Where an organization keeps items out of Personal, Personal isn't
 //!   offered, and a shared folder the person may add to is.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::App;
@@ -19,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::export::{self, Format as ExportFormat};
 use crate::import::{self, Format as ImportFormat, Parsed, Read};
 use crate::kdf::Kdf;
+use crate::vault::Sync;
 
 /// How long the master password, given to export, lasts: time to pick
 /// where the file goes.
@@ -39,7 +42,7 @@ pub struct Exported {
 }
 
 /// Where an import's items go.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     /// The person's own items, with the file's folders.
     Personal,
@@ -48,8 +51,9 @@ pub enum Destination {
     SharedFolder(String),
 }
 
-/// An import, saved: how many items, and whether the sync after it came
-/// through (the vault shows them either way, at the next sync if not now).
+/// An import, saved: how many items (each once, however many tries it
+/// took), and whether the sync after it came through (the vault shows them
+/// either way, at the next sync if not now).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImportSaved {
     pub added: usize,
@@ -79,6 +83,12 @@ const NOTHING_READ: Error = Error::Refused("choose a file to import first");
 const TOO_LARGE: Error = Error::Refused("that file is larger than PassBundle imports (100 MB)");
 const UNREADABLE: Error = Error::Refused(
     "PassBundle couldn't read that file. Check that it's still there, then choose it again",
+);
+/// No sync can show what a request whose answer was lost saved: the items'
+/// key changed since, so they're all encrypted again, or they're where the
+/// person can't see them.
+const CANT_TELL: Error = Error::Refused(
+    "your account's keys, or your access to that shared folder, changed during this import, so PassBundle can't tell which items arrived. Check what's there, then choose the file again",
 );
 const NOT_THERE: Error = Error::Refused(
     "that shared folder isn't one you can add items to. Choose another, or sync to see what's there now",
@@ -224,84 +234,166 @@ impl App {
     /// item encrypted on this device with the keys of where it goes, at most
     /// `BATCH` to a request. Personal gets the file's folders (one already
     /// there of the same name is used) and, for a browser's export, its
-    /// "Check these" folder. A request the server refuses partway leaves the
-    /// ones before it saved (`Parsed::saved` counts them), and saving again
-    /// sends only the rest.
+    /// "Check these" folder.
+    ///
+    /// When a request fails, or its answer is lost, the sync says which
+    /// items arrived (import/sending.rs; `Parsed::saved` counts them), and
+    /// saving again sends only the rest, wherever it goes this time. Saving
+    /// again syncs first: the server may have finished a request given up
+    /// on since. Until a sync comes through, nothing more is sent
+    /// (`ImportUnsure`). If they all turn out to have arrived, it's saved.
     pub fn save_import(&mut self, to: &Destination) -> Result<ImportSaved> {
-        let parsed = self.pending_import.as_ref().ok_or(NOTHING_READ)?;
-        let start = parsed.saved;
-        let vault = self.vault.as_ref().ok_or(Error::SignedOut)?;
-        if self.server.is_none() || self.session.is_none() {
+        let before = match &self.pending_import {
+            Some(pending) => pending.sending.requests,
+            None => return Err(NOTHING_READ),
+        };
+        if self.vault.is_none() {
             return Err(Error::SignedOut);
         }
-        let sent = match to {
+        if before > 0 {
+            if let Err(why) = self.sync() {
+                return Err(unsure(why));
+            }
+            if self.all_arrived()? {
+                return Ok(self.import_saved(true));
+            }
+        }
+        let Err(why) = self.send_import(to) else {
+            let synced = self.sync().is_ok();
+            return Ok(self.import_saved(synced));
+        };
+        let pending = self.pending_import.as_ref();
+        if pending.is_some_and(|p| p.sending.requests == before) {
+            // Refused here, with nothing sent.
+            return Err(why);
+        }
+        match self.sync() {
+            Ok(()) if self.all_arrived()? => Ok(self.import_saved(true)),
+            Ok(()) => Err(why),
+            Err(Error::SignedOut) => Err(unsure(Error::SignedOut)),
+            Err(_) => Err(unsure(why)),
+        }
+    }
+
+    /// Every item of the import is saved: it's done, and forgotten.
+    fn import_saved(&mut self, synced: bool) -> ImportSaved {
+        let added = self.pending_import.take().map_or(0, |p| p.saved);
+        ImportSaved { added, synced }
+    }
+
+    /// Marks the items (and folders) of the import waiting here that a sync,
+    /// as the server sent it, shows arrived. Every sync does, so one that
+    /// arrived and was deleted elsewhere before the next try isn't sent again.
+    pub(super) fn look_for_imported(&mut self, sync: &Sync) {
+        let (Some(vault), Some(pending)) = (&self.vault, self.pending_import.as_mut()) else {
+            return;
+        };
+        if pending.sending.can_tell(vault) {
+            pending.sending.look(sync);
+            pending.saved = pending.sending.arrived();
+        }
+    }
+
+    /// Whether every item of the import has arrived, after a sync. An
+    /// import whose sync can't show what did is given up: sending any of it
+    /// again could save an item twice.
+    fn all_arrived(&mut self) -> Result<bool> {
+        let pending = self.pending_import.as_ref().ok_or(NOTHING_READ)?;
+        if pending.sending.unsure.is_some() {
+            self.pending_import = None;
+            return Err(CANT_TELL);
+        }
+        Ok(pending.saved == pending.items.len())
+    }
+
+    /// Sends what hasn't arrived of the import, up to the first request that
+    /// fails, marking what each request the server took had, and counting
+    /// the requests (`Sending::requests`).
+    fn send_import(&mut self, to: &Destination) -> Result<()> {
+        if *to == Destination::Personal && self.keeps_items_out().is_some() {
+            return Err(KEEPS_ITEMS_OUT);
+        }
+        let (Some(pending), Some(vault), Some(server), Some(session)) = (
+            self.pending_import.as_mut(),
+            self.vault.as_ref(),
+            self.server.as_ref(),
+            self.session.as_mut(),
+        ) else {
+            return Err(Error::SignedOut);
+        };
+        match to {
             Destination::Personal => {
-                if self.keeps_items_out().is_some() {
-                    return Err(KEEPS_ITEMS_OUT);
-                }
-                let ciphers = parsed.items[start..]
-                    .iter()
-                    .map(|item| import::encrypt(vault, item, None))
-                    .collect::<Result<Vec<_>>>()?;
+                let left = pending.sending.prepare(vault, &pending.items, None)?;
                 // Each folder the items go in, as the file names them, then
                 // the one to compare in.
-                let mut names: Vec<String> = parsed.folders.clone();
-                if let Some(check) = &parsed.check_folder {
-                    names.push(check.clone());
-                }
+                let mut names = pending.folders.clone();
+                names.extend(pending.check_folder.clone());
                 let mut folder_of_item: Vec<Option<usize>> =
-                    parsed.items.iter().map(|i| i.folder).collect();
-                if parsed.check_folder.is_some() {
-                    for at in &parsed.to_check {
+                    pending.items.iter().map(|i| i.folder).collect();
+                if pending.check_folder.is_some() {
+                    for at in &pending.to_check {
                         folder_of_item[*at] = Some(names.len() - 1);
                     }
                 }
-                let folder_of_item = folder_of_item.split_off(start);
-                let encrypted: Vec<String> = names
-                    .iter()
-                    .map(|n| vault.user_key().encrypt_str(n).to_string())
-                    .collect();
-                let existing: Vec<Option<String>> = names
-                    .iter()
-                    .map(|n| {
-                        vault
-                            .folders
-                            .iter()
-                            .find(|(_, name)| *name == n)
-                            .map(|(id, _)| id.clone())
-                    })
-                    .collect();
-                let (Some(server), Some(session)) = (&self.server, self.session.as_mut()) else {
-                    return Err(Error::SignedOut);
-                };
-                // The folders first, so every request puts its items in the
-                // same ones; only those an item goes in.
-                let mut ids = existing;
-                for (at, id) in ids.iter_mut().enumerate() {
-                    let used = folder_of_item.contains(&Some(at));
-                    if id.is_none() && used {
-                        *id = Some(server.create_folder(session, &encrypted[at])?);
-                    }
-                }
-                let folders: Vec<(Option<String>, String)> =
-                    ids.into_iter().zip(encrypted).collect();
-                let mut sent: std::result::Result<usize, (Error, usize)> = Ok(0);
-                for (n, batch) in ciphers.chunks(BATCH).enumerate() {
-                    let first = n * BATCH;
-                    let folder_of: Vec<(usize, usize)> = folder_of_item[first..first + batch.len()]
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, f)| f.map(|f| (i, f)))
-                        .collect();
-                    match server.import_items(session, batch, &folders, &folder_of) {
-                        Ok(()) => sent = sent.map(|done| done + batch.len()),
-                        Err(e) => {
-                            sent = Err((e, n * BATCH));
-                            break;
+                pending.sending.name_folders(vault, &names);
+                // The ones left to fill are made first, so every request puts
+                // its items in the same ones. The others go with the first
+                // request, and only that one: the server makes a folder for
+                // every request that names it without an id.
+                let in_use: HashSet<usize> =
+                    left.iter().filter_map(|i| folder_of_item[*i]).collect();
+                let mut empty = Vec::new();
+                for (at, name) in names.iter().enumerate() {
+                    let used = in_use.contains(&at);
+                    let folder = &mut pending.sending.folders[at];
+                    // Made before, unless it was deleted since and is needed.
+                    if let Some(id) = &folder.id {
+                        if vault.folders.contains_key(id) || !used {
+                            continue;
                         }
                     }
+                    folder.id = vault
+                        .folders
+                        .iter()
+                        .find(|(_, n)| *n == name)
+                        .map(|(id, _)| id.clone());
+                    if folder.id.is_some() {
+                        continue;
+                    }
+                    if !used {
+                        empty.push(at);
+                        continue;
+                    }
+                    pending.sending.requests += 1;
+                    folder.id = Some(server.create_folder(session, &folder.name)?);
                 }
-                sent
+                for batch in left.chunks(BATCH) {
+                    let ciphers = pending.sending.batch(None, batch)?;
+                    // The folders these items go in.
+                    let mut used: Vec<usize> =
+                        batch.iter().filter_map(|i| folder_of_item[*i]).collect();
+                    used.sort_unstable();
+                    used.dedup();
+                    let folders: Vec<(Option<String>, String)> = used
+                        .iter()
+                        .copied()
+                        .chain(std::mem::take(&mut empty))
+                        .map(|f| &pending.sending.folders[f])
+                        .map(|f| (f.id.clone(), f.name.clone()))
+                        .collect();
+                    let folder_of: Vec<(usize, usize)> = batch
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(at, i)| {
+                            let folder = used.binary_search(&folder_of_item[*i]?).ok()?;
+                            Some((at, folder))
+                        })
+                        .collect();
+                    pending.sending.requests += 1;
+                    pending.sending.unsure = Some(to.clone());
+                    server.import_items(session, &ciphers, &folders, &folder_of)?;
+                    pending.took(batch);
+                }
             }
             Destination::SharedFolder(id) => {
                 let may = vault.collection_grids.get(id).is_some_and(|g| g.create);
@@ -313,45 +405,37 @@ impl App {
                     return Err(NOT_THERE);
                 };
                 let encrypted_name = vault.encrypt_collection_name(org, name)?;
-                let ciphers = parsed.items[start..]
-                    .iter()
-                    .map(|item| import::encrypt(vault, item, Some(org)))
-                    .collect::<Result<Vec<_>>>()?;
-                let org = org.clone();
-                let (Some(server), Some(session)) = (&self.server, self.session.as_mut()) else {
-                    return Err(Error::SignedOut);
-                };
-                let mut sent: std::result::Result<usize, (Error, usize)> = Ok(0);
-                for (n, batch) in ciphers.chunks(BATCH).enumerate() {
-                    match server.import_organization_items(
+                let left = pending.sending.prepare(vault, &pending.items, Some(org))?;
+                for batch in left.chunks(BATCH) {
+                    let ciphers = pending.sending.batch(Some(org), batch)?;
+                    pending.sending.requests += 1;
+                    pending.sending.unsure = Some(to.clone());
+                    server.import_organization_items(
                         session,
-                        &org,
-                        batch,
+                        org,
+                        &ciphers,
                         id,
                         &encrypted_name,
-                    ) {
-                        Ok(()) => sent = sent.map(|done| done + batch.len()),
-                        Err(e) => {
-                            sent = Err((e, n * BATCH));
-                            break;
-                        }
-                    }
+                    )?;
+                    pending.took(batch);
                 }
-                sent
-            }
-        };
-        let synced = self.sync().is_ok();
-        match sent {
-            Ok(added) => {
-                self.pending_import = None;
-                Ok(ImportSaved { added, synced })
-            }
-            Err((e, done)) => {
-                if let Some(parsed) = self.pending_import.as_mut() {
-                    parsed.saved += done;
-                }
-                Err(e)
             }
         }
+        Ok(())
+    }
+}
+
+fn unsure(why: Error) -> Error {
+    Error::ImportUnsure { why: Box::new(why) }
+}
+
+impl Parsed {
+    /// The server took the request with these items, and said so.
+    fn took(&mut self, batch: &[usize]) {
+        for at in batch {
+            self.sending.mark_arrived(*at);
+        }
+        self.saved = self.sending.arrived();
+        self.sending.unsure = None;
     }
 }
