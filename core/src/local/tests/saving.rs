@@ -669,9 +669,31 @@ fn opening_offers_the_newest_whole_previous_copy_and_never_opens_it_in_vaults_pl
     };
     assert_eq!(previous.copy, PreviousCopy::One);
     assert_eq!(previous.saved, 4);
-    // previous-1 cut short: previous-2 is the newest that's whole.
+    // previous-1 and previous-2 the other way around, as a power cut that
+    // undid some moves could leave them: the newest is still offered.
+    fs::rename(dir.join("previous-1"), dir.join("swap")).unwrap();
+    fs::rename(dir.join("previous-2"), dir.join("previous-1")).unwrap();
+    fs::rename(dir.join("swap"), dir.join("previous-2")).unwrap();
+    let Opening::NotWhole { previous, .. } = local.open(&template.id).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        previous.as_ref().map(|p| (p.copy, p.saved)),
+        Some((PreviousCopy::Two, 4))
+    );
+    fs::rename(dir.join("previous-1"), dir.join("swap")).unwrap();
+    fs::rename(dir.join("previous-2"), dir.join("previous-1")).unwrap();
+    fs::rename(dir.join("swap"), dir.join("previous-2")).unwrap();
+    // previous-1 cut short: previous-2 is the newest that's whole, and
+    // previous-1 can't be chosen.
     let one = fs::read(dir.join("previous-1")).unwrap();
     fs::write(dir.join("previous-1"), &one[..one.len() - 1]).unwrap();
+    let before = snapshot(&template.sandbox.app());
+    assert!(matches!(
+        local.use_previous(&template.id, PreviousCopy::One),
+        Err(KeepError::OnDisk(FileError::NotWhole))
+    ));
+    assert_eq!(snapshot(&template.sandbox.app()), before);
     let Opening::NotWhole { previous, .. } = local.open(&template.id).unwrap() else {
         panic!()
     };
@@ -772,6 +794,103 @@ fn a_save_whose_operations_fail_one_at_a_time_never_loses_the_vault_and_saves_on
     println!("a save, each operation failing: {cases} cases");
 }
 
+/// Making a vault, a new master password, and choosing a previous copy,
+/// with each operation failing in turn: nothing is reported as done but
+/// where it is, what's on the disk is whole and one or the other, and
+/// trying again works.
+#[test]
+fn making_a_new_password_and_choosing_a_copy_with_each_operation_failing_lose_nothing() {
+    let mut cases = 0;
+    // Making a vault: what a failed make made is gone again, but where the
+    // vault is in place.
+    let run = operations(Plan::default(), ready_empty, make);
+    for at in 0..run.seen.len() {
+        let mut case = ready_empty();
+        let plan = Plan {
+            fail: Some((at, Fault::Full)),
+            ..Plan::default()
+        };
+        let (answer, _) = layer::run(plan, || make(&mut case));
+        let found = case.local.list().unwrap();
+        match answer {
+            Err(KeepError::NotConfirmed) => {
+                assert!(matches!(found.as_slice(), [Found::Vault(_)]), "#{at}")
+            }
+            Err(_) => assert_eq!(found, [], "#{at}"),
+            Ok(()) => panic!("#{at}: made"),
+        }
+        make(&mut case).unwrap();
+        cases += 1;
+    }
+    // A new master password.
+    let template = template(4);
+    let (new, new_text) = new_keys(&template);
+    let change = |case: &mut Ready| {
+        case.kept
+            .as_mut()
+            .unwrap()
+            .change_to(&new, &body_of(&new_text))
+            .map(|_| ())
+    };
+    let run = operations(Plan::default(), || ready_from(&template), change);
+    for at in 0..run.seen.len() {
+        let mut case = ready_from(&template);
+        let plan = Plan {
+            fail: Some((at, Fault::Broken)),
+            ..Plan::default()
+        };
+        let (answer, _) = layer::run(plan, || change(&mut case));
+        let id = case.id.clone().unwrap();
+        let in_place = matches!(answer, Ok(()) | Err(KeepError::NotConfirmed));
+        let key = if in_place {
+            new.user_key()
+        } else {
+            keys().user_key()
+        };
+        let (_, body) = open_kept(&case.local, &id, key);
+        let expected = if in_place {
+            new_text.clone()
+        } else {
+            text_n(4)
+        };
+        assert_eq!(body.text(), expected, "#{at}");
+        // The same vault in memory: its next save works, under whichever
+        // key is in place.
+        let kept = case.kept.as_mut().unwrap();
+        if !in_place {
+            kept.change_to(&new, &body_of(&new_text)).unwrap();
+        }
+        kept.save(&body_of(&new_text)).unwrap();
+        cases += 1;
+    }
+    // Choosing a previous copy.
+    let damaged = damaged();
+    let damaged_file = fs::read(damaged.sandbox.vault_dir(&damaged.id).join("vault")).unwrap();
+    let choose = |case: &mut Ready| {
+        case.local
+            .use_previous(case.id.as_ref().unwrap(), PreviousCopy::One)
+            .map(|_| ())
+    };
+    let run = operations(Plan::default(), || ready_damaged(&damaged), choose);
+    for at in 0..run.seen.len() {
+        let mut case = ready_damaged(&damaged);
+        let plan = Plan {
+            fail: Some((at, Fault::Denied)),
+            ..Plan::default()
+        };
+        let (answer, _) = layer::run(plan, || choose(&mut case));
+        let dir = case.sandbox.vault_dir(case.id.as_ref().unwrap());
+        let vault = fs::read(dir.join("vault")).unwrap();
+        match answer {
+            Ok(()) | Err(KeepError::NotConfirmed) => assert_ne!(vault, damaged_file, "#{at}"),
+            Err(_) => assert_eq!(vault, damaged_file, "#{at}"),
+        }
+        after_choosing(&case, &format!("#{at}"), &damaged_file);
+        cases += 1;
+    }
+    println!("making, a new password, and choosing, each operation failing: {cases} cases");
+}
+
 /// A save whose last flush fails: `vault` is the new file, the caller is
 /// told it wasn't saved, and the next save doesn't take the new file for
 /// someone else's, counts on from it, and is saved.
@@ -835,7 +954,8 @@ fn a_save_refuses_an_older_copy_a_damaged_one_or_another_vault_and_changes_nothi
     let template = template(4);
     let other_vault = another_vault();
     type Change = Box<dyn Fn(&Path)>;
-    let changes: Vec<(&str, Change, fn(&KeepError) -> bool)> = vec![
+    type Expected = fn(&KeepError) -> bool;
+    let changes: Vec<(&str, Change, Expected)> = vec![
         (
             "an older save put back",
             Box::new(|dir: &Path| {
@@ -878,6 +998,23 @@ fn a_save_refuses_an_older_copy_a_damaged_one_or_another_vault_and_changes_nothi
             "not there",
             Box::new(|dir: &Path| fs::remove_file(dir.join("vault")).unwrap()),
             |error| matches!(error, KeepError::Missing),
+        ),
+        (
+            "another vault under the same key, saved more times",
+            Box::new(|dir: &Path| {
+                let other = keys()
+                    .with_vault_id("00000000-0000-4000-8000-000000000000")
+                    .with_saved(20);
+                let mut bytes = Vec::new();
+                other
+                    .save(&body_n(9))
+                    .unwrap()
+                    .file
+                    .write_to(&mut bytes)
+                    .unwrap();
+                fs::write(dir.join("vault"), bytes).unwrap();
+            }),
+            |error| matches!(error, KeepError::OnDisk(FileError::Changed)),
         ),
     ];
     for (what, change, expected) in changes {
@@ -1372,6 +1509,7 @@ fn save_times() {
             items.join(",")
         );
         let body = body_of(&text);
+        case.kept.as_mut().unwrap().save(&body).unwrap();
         let start = Instant::now();
         let saved = case.kept.as_ref().unwrap().vault().save(&body).unwrap();
         let encrypting = start.elapsed();
@@ -1387,6 +1525,10 @@ fn save_times() {
             encrypting.as_secs_f64() * 1000.0
         );
         // Each operation, and the work until the next one began.
+        println!(
+            "    {:>7.1} ms  opening the folders",
+            (run.times[0] - start).as_secs_f64() * 1000.0
+        );
         let mut times = run.times.clone();
         times.push(start + took);
         for (at, (op, path)) in run.seen.iter().enumerate() {

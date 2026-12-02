@@ -242,10 +242,14 @@ impl Folder {
     /// that way past a power cut: the folder itself on Apple systems and
     /// Linux; on Windows, which can't flush a folder, the file `after`,
     /// whose last change is the one to keep (NTFS writes its log that far).
+    /// Opening that file can meet a sharing violation, tried again for up
+    /// to 2 seconds as a rename's is.
     pub(super) fn flush(&self, after: Option<&str>) -> io::Result<()> {
-        #[cfg(test)]
-        layer::before(Op::FlushFolder, &self.path)?;
-        self.sys.flush(after.map(OsStr::new))?;
+        retrying(|| {
+            #[cfg(test)]
+            layer::before(Op::FlushFolder, &self.path)?;
+            self.sys.flush(after.map(OsStr::new))
+        })?;
         #[cfg(test)]
         layer::after(|| Done::FlushFolder(self.path.clone()))?;
         Ok(())

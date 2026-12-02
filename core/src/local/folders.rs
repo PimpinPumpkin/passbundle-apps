@@ -405,7 +405,14 @@ impl Local {
                 .find(|name| matches!(folder.kind(name), Ok(Kind::Missing)))
                 .ok_or(KeepError::Io(io::ErrorKind::AlreadyExists))?;
             if let Err(error) = second_name(&folder, VAULT, &name) {
-                let _ = folder.remove(&name);
+                // Part of a copy of its own is deleted; a name something
+                // else took meanwhile is left.
+                if !matches!(
+                    error,
+                    KeepError::Io(io::ErrorKind::AlreadyExists) | KeepError::NotOurs
+                ) {
+                    let _ = folder.remove(&name);
+                }
                 return Err(error);
             }
             folder.flush(Some(&name))?;
@@ -458,6 +465,7 @@ impl Local {
     fn remove(&self, id: &FolderId, unfinished: bool) -> Result<(), KeepError> {
         let local = Folder::open(&self.dir()).map_err(missing)?;
         let folder = local.folder(id.as_str()).map_err(missing)?;
+        may_take_lock()?;
         let lock = folder.lock(LOCK, self.wait)?.ok_or(KeepError::Busy)?;
         if unfinished && holds_a_vault(&folder)? {
             return Err(KeepError::IsAVault);

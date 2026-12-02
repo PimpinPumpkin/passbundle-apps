@@ -63,6 +63,7 @@ mod unix {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
+    use super::super::super::disk::layer::{self, Op, Plan};
     use super::*;
 
     /// A file and a folder outside the app's, unreadable, with what's in
@@ -216,6 +217,110 @@ mod unix {
                 "{name}"
             );
         }
+    }
+
+    /// A link made at `vault.partial` just after a save deleted what was
+    /// left there and just before it makes the file new, as another process
+    /// could: the save is refused (`O_EXCL`), and the file outside isn't
+    /// written through it. A link put in place of `vault.partial` just
+    /// before it's read back isn't followed (`O_NOFOLLOW`).
+    #[test]
+    fn links_put_in_place_during_a_save_are_never_written_or_read_through() {
+        let template = template(4);
+        let run = {
+            let mut case = ready_from(&template);
+            let (answer, run) = layer::run(Plan::default(), || {
+                case.kept.as_mut().unwrap().save(&body_n(5))
+            });
+            answer.unwrap();
+            run
+        };
+        let create = run
+            .seen
+            .iter()
+            .position(|(op, path)| *op == Op::Create && path.ends_with("vault.partial"))
+            .unwrap();
+        let read_back = run
+            .seen
+            .iter()
+            .position(|(op, path)| *op == Op::Read && path.ends_with("vault.partial"))
+            .unwrap();
+        for (at, hard, what) in [
+            (create, true, "a hard link before the new file is made"),
+            (create, false, "a symbolic link before the new file is made"),
+            (read_back, false, "a symbolic link before it's read back"),
+        ] {
+            let mut case = ready_from(&template);
+            let theirs = case.sandbox.outside().join("theirs");
+            fs::write(&theirs, "theirs").unwrap();
+            let before = snapshot(&case.sandbox.outside());
+            let target = theirs.clone();
+            let plan = Plan {
+                tamper: Some((
+                    at,
+                    Box::new(move |path: &Path| {
+                        let _ = fs::remove_file(path);
+                        if hard {
+                            fs::hard_link(&target, path).unwrap();
+                        } else {
+                            symlink(&target, path).unwrap();
+                        }
+                    }),
+                )),
+                ..Plan::default()
+            };
+            let (answer, _) = layer::run(plan, || case.kept.as_mut().unwrap().save(&body_n(5)));
+            assert!(answer.is_err(), "{what}: {answer:?}");
+            assert_eq!(snapshot(&case.sandbox.outside()), before, "{what}");
+            let partial = case
+                .sandbox
+                .vault_dir(case.id.as_ref().unwrap())
+                .join("vault.partial");
+            if !hard {
+                // Left where it is: a link is never deleted.
+                assert!(is_link(&partial), "{what}");
+                fs::remove_file(&partial).unwrap();
+            }
+            vault_is(&case, what, &text_n(4));
+        }
+    }
+
+    /// A pipe put in place of `vault` just before a save opens it, after
+    /// the save looked at the name: the open doesn't wait for it
+    /// (`O_NONBLOCK`), and it's refused as not a plain file.
+    #[test]
+    fn a_pipe_put_in_place_during_a_save_is_refused_without_waiting() {
+        let template = template(4);
+        let run = {
+            let mut case = ready_from(&template);
+            let (answer, run) = layer::run(Plan::default(), || {
+                case.kept.as_mut().unwrap().save(&body_n(5))
+            });
+            answer.unwrap();
+            run
+        };
+        let read = run
+            .seen
+            .iter()
+            .position(|(op, path)| *op == Op::Read && path.ends_with("vault"))
+            .unwrap();
+        let mut case = ready_from(&template);
+        let plan = Plan {
+            tamper: Some((
+                read,
+                Box::new(|path: &Path| {
+                    fs::rename(path, path.with_file_name("vault-aside")).unwrap();
+                    let made = std::process::Command::new("mkfifo")
+                        .arg(path)
+                        .status()
+                        .unwrap();
+                    assert!(made.success());
+                }),
+            )),
+            ..Plan::default()
+        };
+        let (answer, _) = layer::run(plan, || case.kept.as_mut().unwrap().save(&body_n(5)));
+        assert!(matches!(answer, Err(KeepError::NotOurs)), "{answer:?}");
     }
 
     /// A partial file that's a second name for a file outside: a save

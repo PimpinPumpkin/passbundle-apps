@@ -290,8 +290,10 @@ fn every_power_cut(
         for done in &done[..cut] {
             model.apply(done);
         }
+        let last = cut == done.len();
         for disk in model.after_a_power_cut() {
-            if !tried.insert(disk.clone()) {
+            let new = tried.insert(disk.clone());
+            if !new && !last {
                 continue;
             }
             let sandbox = Sandbox::new();
@@ -312,10 +314,12 @@ fn every_power_cut(
             };
             let what = format!("a power cut after {cut} of {} operations", done.len());
             // Once the run has said it's done, a power cut can't undo it.
-            if cut == done.len() {
+            if last {
                 finished(&start, &what);
             }
-            restart(&start, &what);
+            if new {
+                restart(&start, &what);
+            }
         }
     }
     tried.len()

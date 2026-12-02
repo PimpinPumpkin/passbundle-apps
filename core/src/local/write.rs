@@ -152,6 +152,15 @@ impl Unlocked {
         &self.user_key
     }
 
+    /// The same keys, for a vault with another id.
+    #[cfg(test)]
+    pub(super) fn with_vault_id(&self, vault_id: &str) -> Unlocked {
+        Unlocked {
+            vault_id: vault_id.to_owned(),
+            ..self.clone()
+        }
+    }
+
     /// The same keys, as if saved this many times.
     #[cfg(test)]
     pub(super) fn with_saved(&self, saved: u64) -> Unlocked {
