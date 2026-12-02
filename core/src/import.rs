@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 mod lastpass;
 mod one_password;
+pub(crate) mod sending;
 mod ssh_key;
 
 use serde_json::{json, Value};
@@ -195,9 +196,11 @@ pub struct Parsed {
     pub left_out: Vec<(LeftOut, usize)>,
     /// Fields named like PassBundle's own that came in under a visible name.
     pub renamed: usize,
-    /// How many of `items`, from the first, the server has already taken
-    /// (a save refused partway): saving again sends only the rest.
+    /// How many of `items` the server has already (a save that failed
+    /// partway): saving again sends only the rest.
     pub saved: usize,
+    /// What saving them sends, encrypted, and which arrived (sending.rs).
+    pub(crate) sending: Box<sending::Sending>,
 }
 
 impl Parsed {
@@ -212,6 +215,7 @@ impl Parsed {
             left_out: Vec::new(),
             renamed: 0,
             saved: 0,
+            sending: Box::default(),
         }
     }
 

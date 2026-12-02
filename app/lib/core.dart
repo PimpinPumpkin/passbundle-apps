@@ -1854,7 +1854,9 @@ class Core {
 
   /// Saves the file read last, [to] "personal" or "folder:" and a shared
   /// folder's id, then syncs: `{ok, added, synced}`, or the words to show
-  /// with how many the server took before it refused (`saved`).
+  /// with how many the server has (`saved`), how many are left (`left`: 0
+  /// once the core has given the import up), and whether only a sync can
+  /// say which (`unsure`).
   static Future<Answer> importSave(String to) => _background(
     (c, a) => c._with([a, to], (p) => c._answer(c._importSave(p[0], p[1]))),
   );

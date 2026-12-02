@@ -112,10 +112,47 @@ pub fn stand_in_with(
     refuse: Vec<(&'static str, &'static str)>,
     archived: &[&str],
 ) -> (String, Asked) {
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", server.server_addr().to_ip().unwrap());
-    let asked: Asked = Arc::new(Mutex::new(Vec::new()));
-    let log = asked.clone();
+    let it = StandIn::start(refuse, archived);
+    (it.url, it.asked)
+}
+
+/// A stand-in whose vault a test reads and changes, as another device
+/// would, and which can refuse an import partway.
+pub struct StandIn {
+    pub url: String,
+    pub asked: Asked,
+    /// What it keeps, as a sync has it.
+    pub sync: Arc<Mutex<Value>>,
+    /// Imports to refuse, in order: each saves this many of its items, one
+    /// at a time, then is refused, as a server that doesn't save all of a
+    /// request or none of it does. None takes the import.
+    pub refuse_after: Arc<Mutex<Vec<Option<usize>>>>,
+    /// The session has ended: every sync is refused.
+    pub signed_out: Arc<Mutex<bool>>,
+}
+
+/// What `StandIn::refuse_after` says.
+pub const PARTWAY: &str = "This item is too large to save.";
+
+impl StandIn {
+    pub fn start(refuse: Vec<(&'static str, &'static str)>, archived: &[&str]) -> StandIn {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let it = StandIn {
+            url: format!("http://{}", server.server_addr().to_ip().unwrap()),
+            asked: Arc::default(),
+            sync: Arc::new(Mutex::new(sample_sync(archived))),
+            refuse_after: Arc::default(),
+            signed_out: Arc::default(),
+        };
+        let (log, kept) = (it.asked.clone(), it.sync.clone());
+        let (refuse_after, signed_out) = (it.refuse_after.clone(), it.signed_out.clone());
+        std::thread::spawn(move || serve(server, refuse, log, kept, refuse_after, signed_out));
+        it
+    }
+}
+
+/// The vectors' sample vault, as the stand-in keeps it.
+fn sample_sync(archived: &[&str]) -> Value {
     let mut sync = core_vectors()["sync"].clone();
     for c in sync["ciphers"].as_array_mut().unwrap() {
         if archived.contains(&c["id"].as_str().unwrap()) {
@@ -128,121 +165,166 @@ pub fn stand_in_with(
         "seePasswords": true, "create": true, "edit": true, "delete": true, "export": true,
         "share": true, "print": true, "viewHistory": true, "manage": false,
     });
-    std::thread::spawn(move || {
-        let mut made = 0;
-        for mut request in server.incoming_requests() {
-            let path = request.url().to_owned();
-            let method = request.method().to_string();
-            let mut body = String::new();
-            let _ = request.as_reader().read_to_string(&mut body);
-            let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            log.lock()
-                .unwrap()
-                .push((format!("{method} {path}"), body.clone()));
-            let json = |status: u16, body: String| {
-                tiny_http::Response::from_string(body)
-                    .with_status_code(status)
-                    .with_header(
-                        tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
-                    )
-            };
-            if let Some((_, words)) = refuse.iter().find(|(p, _)| path.starts_with(p)) {
-                let _ = request.respond(json(400, json!({ "message": words }).to_string()));
-                continue;
-            }
-            let ciphers = sync["ciphers"].as_array_mut().unwrap();
-            let answer = if path == "/identity/connect/token" {
-                json!({"access_token":"a.b.c","expires_in":3600,"refresh_token":"next","token_type":"Bearer"})
-            } else if path.starts_with("/api/sync") {
-                sync.clone()
-            } else if let Some(id) = path
-                .strip_prefix("/api/keykeeper/ciphers/")
-                .and_then(|r| r.strip_suffix("/history"))
-            {
-                // One earlier version: the item as it is.
-                let cipher = sync["ciphers"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|c| c["id"] == id)
-                    .unwrap()
-                    .clone();
-                json!({ "hidePasswords": false, "data": [{ "id": "version-1", "revisionDate": "2026-11-01T09:00:00.000000Z", "savedBy": null, "cipher": cipher }] })
-            } else if method == "POST" && (path == "/api/ciphers" || path == "/api/ciphers/create")
-            {
-                // A new item, given an id: the person's own, or an
-                // organization's in the shared folders named with it.
-                let (mut c, collections) = match path.as_str() {
-                    "/api/ciphers" => (body.clone(), json!([])),
-                    _ => (body["cipher"].clone(), body["collectionIds"].clone()),
-                };
-                made += 1;
-                c["id"] = format!("00000000-0000-4000-9000-{made:012}").into();
-                c["collectionIds"] = collections;
-                c["edit"] = true.into();
-                c["viewPassword"] = true.into();
-                ciphers.push(c.clone());
-                c
-            } else if let Some(rest) = path.strip_prefix("/api/ciphers/") {
-                let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-                match (method.as_str(), action) {
-                    ("POST", _) if id.starts_with("import") => {
-                        for (at, c) in body["ciphers"].as_array().unwrap().iter().enumerate() {
-                            let mut c = c.clone();
-                            made += 1;
-                            c["id"] = format!("00000000-0000-4000-9000-{made:012}").into();
-                            c["collectionIds"] = json!([]);
-                            // In its folder, as the server puts it.
-                            let folder = body["folderRelationships"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .find(|r| r["key"] == at)
-                                .map(|r| {
-                                    body["folders"][r["value"].as_u64().unwrap() as usize]["id"]
-                                        .clone()
-                                });
-                            c["folderId"] = folder.unwrap_or(Value::Null);
-                            ciphers.push(c);
-                        }
-                        Value::Null
-                    }
-                    ("PUT", "archive" | "unarchive") => {
-                        let c = ciphers.iter_mut().find(|c| c["id"] == id).unwrap();
-                        c["archivedDate"] = if action == "archive" {
-                            "2026-11-16T09:00:00.000000Z".into()
-                        } else {
-                            Value::Null
-                        };
-                        c.clone()
-                    }
-                    ("PUT", "") => {
-                        let c = ciphers.iter_mut().find(|c| c["id"] == id).unwrap();
-                        let mut saved = body.clone();
-                        saved["id"] = id.into();
-                        saved["collectionIds"] = c["collectionIds"].clone();
-                        saved["edit"] = true.into();
-                        saved["viewPassword"] = true.into();
-                        *c = saved.clone();
-                        saved
-                    }
-                    _ => json!({}),
-                }
-            } else if path == "/api/folders" {
-                made += 1;
-                let id = format!("f0000000-0000-4000-9000-{made:012}");
-                sync["folders"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({ "id": id, "name": body["name"] }));
-                json!({ "id": id, "name": body["name"], "object": "folder" })
-            } else {
-                json!({})
-            };
-            let _ = request.respond(json(200, answer.to_string()));
+    sync
+}
+
+fn serve(
+    server: tiny_http::Server,
+    refuse: Vec<(&'static str, &'static str)>,
+    log: Asked,
+    kept: Arc<Mutex<Value>>,
+    refuse_after: Arc<Mutex<Vec<Option<usize>>>>,
+    signed_out: Arc<Mutex<bool>>,
+) {
+    let mut made = 0;
+    for mut request in server.incoming_requests() {
+        let path = request.url().to_owned();
+        let method = request.method().to_string();
+        let mut body = String::new();
+        let _ = request.as_reader().read_to_string(&mut body);
+        let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        log.lock()
+            .unwrap()
+            .push((format!("{method} {path}"), body.clone()));
+        let json = |status: u16, body: String| {
+            tiny_http::Response::from_string(body)
+                .with_status_code(status)
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                )
+        };
+        if let Some((_, words)) = refuse.iter().find(|(p, _)| path.starts_with(p)) {
+            let _ = request.respond(json(400, json!({ "message": words }).to_string()));
+            continue;
         }
-    });
-    (url, asked)
+        if path.starts_with("/api/sync") && *signed_out.lock().unwrap() {
+            let _ = request.respond(json(401, "{}".into()));
+            continue;
+        }
+        let mut sync = kept.lock().unwrap();
+        let mut refused = None;
+        let answer = if path == "/identity/connect/token" {
+            json!({"access_token":"a.b.c","expires_in":3600,"refresh_token":"next","token_type":"Bearer"})
+        } else if path.starts_with("/api/sync") {
+            sync.clone()
+        } else if let Some(id) = path
+            .strip_prefix("/api/keykeeper/ciphers/")
+            .and_then(|r| r.strip_suffix("/history"))
+        {
+            // One earlier version: the item as it is.
+            let cipher = sync["ciphers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap()
+                .clone();
+            json!({ "hidePasswords": false, "data": [{ "id": "version-1", "revisionDate": "2026-11-01T09:00:00.000000Z", "savedBy": null, "cipher": cipher }] })
+        } else if method == "POST" && (path == "/api/ciphers" || path == "/api/ciphers/create") {
+            // A new item, given an id: the person's own, or an
+            // organization's in the shared folders named with it.
+            let (mut c, collections) = match path.as_str() {
+                "/api/ciphers" => (body.clone(), json!([])),
+                _ => (body["cipher"].clone(), body["collectionIds"].clone()),
+            };
+            made += 1;
+            c["id"] = format!("00000000-0000-4000-9000-{made:012}").into();
+            c["collectionIds"] = collections;
+            c["edit"] = true.into();
+            c["viewPassword"] = true.into();
+            sync["ciphers"].as_array_mut().unwrap().push(c.clone());
+            c
+        } else if let Some(rest) = path.strip_prefix("/api/ciphers/") {
+            let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+            match (method.as_str(), action) {
+                ("POST", _) if id.starts_with("import") => {
+                    // Its folders first, as the server does: one whose
+                    // id isn't there (or has none) is made.
+                    let mut folders = Vec::new();
+                    for f in body["folders"].as_array().into_iter().flatten() {
+                        let here = sync["folders"].as_array_mut().unwrap();
+                        if !here.iter().any(|h| h["id"] == f["id"]) {
+                            made += 1;
+                            let id = format!("f0000000-0000-4000-9000-{made:012}");
+                            here.push(json!({ "id": id, "name": f["name"] }));
+                            folders.push(Value::from(id));
+                        } else {
+                            folders.push(f["id"].clone());
+                        }
+                    }
+                    // The item's folder, or its organization's, as the
+                    // server puts it.
+                    let place = |at: usize, places: &str| {
+                        body[places]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|r| r["key"] == at)
+                            .map(|r| r["value"].as_u64().unwrap() as usize)
+                    };
+                    let mut after = refuse_after.lock().unwrap();
+                    let stop = match after.is_empty() {
+                        true => None,
+                        false => after.remove(0),
+                    };
+                    for (at, c) in body["ciphers"].as_array().unwrap().iter().enumerate() {
+                        if stop == Some(at) {
+                            refused = Some(PARTWAY);
+                            break;
+                        }
+                        let mut c = c.clone();
+                        made += 1;
+                        c["id"] = format!("00000000-0000-4000-9000-{made:012}").into();
+                        c["edit"] = true.into();
+                        c["viewPassword"] = true.into();
+                        c["folderId"] = place(at, "folderRelationships")
+                            .map_or(Value::Null, |f| folders[f].clone());
+                        c["collectionIds"] = place(at, "collectionRelationships")
+                            .map_or(json!([]), |f| json!([body["collections"][f]["id"]]));
+                        sync["ciphers"].as_array_mut().unwrap().push(c);
+                    }
+                    Value::Null
+                }
+                ("PUT", "archive" | "unarchive") => {
+                    let ciphers = sync["ciphers"].as_array_mut().unwrap();
+                    let c = ciphers.iter_mut().find(|c| c["id"] == id).unwrap();
+                    c["archivedDate"] = if action == "archive" {
+                        "2026-11-16T09:00:00.000000Z".into()
+                    } else {
+                        Value::Null
+                    };
+                    c.clone()
+                }
+                ("PUT", "") => {
+                    let ciphers = sync["ciphers"].as_array_mut().unwrap();
+                    let c = ciphers.iter_mut().find(|c| c["id"] == id).unwrap();
+                    let mut saved = body.clone();
+                    saved["id"] = id.into();
+                    saved["collectionIds"] = c["collectionIds"].clone();
+                    saved["edit"] = true.into();
+                    saved["viewPassword"] = true.into();
+                    *c = saved.clone();
+                    saved
+                }
+                _ => json!({}),
+            }
+        } else if path == "/api/folders" {
+            made += 1;
+            let id = format!("f0000000-0000-4000-9000-{made:012}");
+            sync["folders"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "id": id, "name": body["name"] }));
+            json!({ "id": id, "name": body["name"], "object": "folder" })
+        } else {
+            json!({})
+        };
+        drop(sync);
+        let _ = request.respond(match refused {
+            Some(words) => json(400, json!({ "message": words }).to_string()),
+            None => json(200, answer.to_string()),
+        });
+    }
 }
 
 pub fn sent(asked: &Asked, start: &str) -> Vec<Value> {

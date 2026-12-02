@@ -1,9 +1,11 @@
 //! Copying a secret without it passing through Dart (docs/core.md, "Memory"):
 //! the core puts it on the clipboard, marked to stay out of clipboard history
-//! where the OS has a way (Windows: history, cloud clipboard, and clipboard
-//! monitors; macOS: the concealed type clipboard managers respect), and clears
-//! it after 30 seconds if it's still there. Phones copy through the app's own
-//! native piece instead (docs/phones.md, "Copying"), which isn't built yet.
+//! and off the person's other devices where the OS has a way (Windows:
+//! history, cloud clipboard, and clipboard monitors; macOS: the concealed type
+//! clipboard managers respect, and only on this Mac, never Universal
+//! Clipboard), and clears it after 30 seconds if it's still there. Phones
+//! copy through the app's own native piece instead (docs/phones.md,
+//! "Copying").
 
 #[cfg(not(phone))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,10 +30,59 @@ static CLIPBOARD: Mutex<Option<Clipboard>> = Mutex::new(None);
 #[cfg(not(phone))]
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Copying a secret on a Mac. arboard can't keep it on this Mac: that's an
+/// option of preparing the pasteboard, which lasts until the pasteboard is
+/// next prepared or cleared (AppKit's NSPasteboard.h), and arboard clears it
+/// before every write. So this prepares it and writes what arboard would, in
+/// arboard's order: the text, then the concealed type.
+///
+/// Nothing here is `unsafe`: objc2-app-kit has these calls as safe ones.
+/// Apple doesn't say that NSPasteboard is only for the main thread, or that
+/// several threads may use it at once. Copies come from whichever thread the
+/// app calls on, and clearing has its own, so each takes `CLIPBOARD`'s lock
+/// (`with_clipboard`), and each asks for the pasteboard itself: no
+/// NSPasteboard of ours goes to another thread. (arboard keeps one, and says
+/// that's fine: it's `Send` and `Sync`.) What Flutter copies doesn't take
+/// the lock.
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+    use objc2::sel;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions};
+    use objc2_foundation::{ns_string, NSArray, NSString};
+
+    use crate::error::{Error, Result};
+
+    /// Puts a secret on `pasteboard`, marked concealed, for this Mac only, or
+    /// not at all.
+    pub fn copy_secret(pasteboard: &NSPasteboard, text: &str) -> Result<()> {
+        // AppKit's own copies of the text go when this ends, not whenever
+        // the thread does.
+        autoreleasepool(|_| {
+            if !pasteboard.respondsToSelector(sel!(prepareForNewContentsWithOptions:)) {
+                return Err(Error::Clipboard);
+            }
+            // Preparing it raises the count of its changes, and answers it.
+            let before = pasteboard.changeCount();
+            let prepared = pasteboard
+                .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+            if prepared <= before {
+                return Err(Error::Clipboard);
+            }
+            let text = ProtocolObject::from_retained(NSString::from_str(text));
+            if !pasteboard.writeObjects(&NSArray::from_retained_slice(&[text])) {
+                return Err(Error::Clipboard);
+            }
+            pasteboard
+                .setString_forType(ns_string!(""), ns_string!("org.nspasteboard.ConcealedType"));
+            Ok(())
+        })
+    }
+}
+
 #[cfg(not(phone))]
-fn with_clipboard<T>(
-    f: impl FnOnce(&mut Clipboard) -> std::result::Result<T, arboard::Error>,
-) -> Result<T> {
+fn with_clipboard<T, E>(f: impl FnOnce(&mut Clipboard) -> std::result::Result<T, E>) -> Result<T> {
     let mut guard = CLIPBOARD.lock().map_err(|_| Error::Clipboard)?;
     if guard.is_none() {
         *guard = Some(Clipboard::new().map_err(|_| Error::Clipboard)?);
@@ -42,6 +93,10 @@ fn with_clipboard<T>(
 /// Copies a secret, and clears it after `clear_after` if nothing replaced it.
 #[cfg(not(phone))]
 pub fn copy_secret(text: &str, clear_after: Duration) -> Result<()> {
+    // arboard found the general pasteboard, so it's there to ask for.
+    #[cfg(target_os = "macos")]
+    with_clipboard(|_| mac::copy_secret(&objc2_app_kit::NSPasteboard::generalPasteboard(), text))?;
+    #[cfg(not(target_os = "macos"))]
     with_clipboard(|c| {
         let set = c.set();
         #[cfg(target_os = "windows")]
@@ -50,11 +105,6 @@ pub fn copy_secret(text: &str, clear_after: Duration) -> Result<()> {
             set.exclude_from_history()
                 .exclude_from_cloud()
                 .exclude_from_monitoring()
-        };
-        #[cfg(target_os = "macos")]
-        let set = {
-            use arboard::SetExtApple;
-            set.exclude_from_history()
         };
         set.text(text)
     })?;
@@ -117,5 +167,43 @@ mod tests {
         copy_text("ana@example.test").unwrap();
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(read(), "ana@example.test", "what was copied since stays");
+    }
+
+    /// What a secret's copy puts on a pasteboard: one of this test's own,
+    /// with a name nobody else has, never the general one, so it runs
+    /// anywhere. Nothing AppKit gives back says the pasteboard is for this
+    /// Mac only (its types and counts are the same without the option), so
+    /// this can't show that, or Universal Clipboard leaving it alone, which
+    /// takes two devices. It does show that nothing cleared or prepared the
+    /// pasteboard again after it was prepared, which is what ends the option.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_secret_on_a_mac_is_concealed_text_on_a_pasteboard_prepared_once() {
+        use objc2::{msg_send, rc::Retained};
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use objc2_foundation::{ns_string, NSString};
+
+        struct Own(Retained<NSPasteboard>);
+        impl Drop for Own {
+            fn drop(&mut self) {
+                // SAFETY: `releaseGlobally` takes and answers nothing, and
+                // this pasteboard isn't used after it. objc2-app-kit
+                // doesn't have it.
+                let () = unsafe { msg_send![&self.0, releaseGlobally] };
+            }
+        }
+        let own = Own(NSPasteboard::pasteboardWithUniqueName());
+        let read = |kind: &NSString| own.0.stringForType(kind).map(|s| s.to_string());
+        // SAFETY: a constant AppKit sets before anything can read it.
+        let string = unsafe { NSPasteboardTypeString };
+        // The second takes the place of the first.
+        for text in ["not-a-real-password-3", "not-a-real-password-4"] {
+            let before = own.0.changeCount();
+            mac::copy_secret(&own.0, text).unwrap();
+            assert_eq!(own.0.changeCount(), before + 1);
+            assert_eq!(read(string).as_deref(), Some(text));
+            let concealed = read(ns_string!("org.nspasteboard.ConcealedType"));
+            assert_eq!(concealed.as_deref(), Some(""));
+        }
     }
 }
