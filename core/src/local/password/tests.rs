@@ -2,8 +2,13 @@
 //! of NFC, which runs through `take`: what it gives is what the key is
 //! derived from.
 
+// Cargo's registry is on the computer that builds: phones' tests run on an
+// emulator or a simulator, which can't see it.
+#[cfg(not(phone))]
 use std::collections::HashSet;
+#[cfg(not(phone))]
 use std::fs;
+#[cfg(not(phone))]
 use std::path::PathBuf;
 
 use icu_normalizer::properties::{
@@ -27,7 +32,8 @@ fn every_char() -> impl Iterator<Item = char> {
 }
 
 /// A locked crate's files, where cargo unpacked them to build this: its
-/// registry, in cargo's folder.
+/// registry, in cargo's folder. Not on phones, whose tests can't see it.
+#[cfg(not(phone))]
 fn unpacked(name: &str) -> PathBuf {
     // By line, since a checkout on Windows may end them with CRLF.
     let mut lock = include_str!("../../../Cargo.lock").lines();
@@ -53,6 +59,7 @@ fn unpacked(name: &str) -> PathBuf {
 
 /// Where each data crate says its data came from: the ICU (or Unicode) and
 /// CLDR releases.
+#[cfg(not(phone))]
 fn sources(data_crate: &str) -> Vec<String> {
     let manifest = fs::read_to_string(unpacked(data_crate).join("Cargo.toml")).unwrap();
     let mut inside = false;
@@ -70,18 +77,22 @@ fn sources(data_crate: &str) -> Vec<String> {
 
 #[test]
 fn the_two_crates_have_data_from_the_same_unicode() {
-    // What each says its data was made from.
-    let from = sources("icu_normalizer_data");
-    assert!(
-        from.iter()
-            .any(|l| l.contains("sources.icuexport]") || l.contains("sources.unicode]")),
-        "it says which release: {from:?}"
-    );
-    assert_eq!(
-        from,
-        sources("icu_properties_data"),
-        "update icu_normalizer and icu_properties together"
-    );
+    // What each says its data was made from, where cargo's registry can be
+    // read: not on phones, whose tests run on an emulator or a simulator.
+    #[cfg(not(phone))]
+    {
+        let from = sources("icu_normalizer_data");
+        assert!(
+            from.iter()
+                .any(|l| l.contains("sources.icuexport]") || l.contains("sources.unicode]")),
+            "it says which release: {from:?}"
+        );
+        assert_eq!(
+            from,
+            sources("icu_properties_data"),
+            "update icu_normalizer and icu_properties together"
+        );
+    }
 
     // And the data itself, whatever the packages say. Each Unicode version
     // with a new mark gives it a combining class, and both crates have those.
@@ -123,7 +134,9 @@ fn the_data_is_unicode_17_or_later() {
 /// Unicode's NormalizationTest.txt for the crate's version: from the locked
 /// icu_normalizer's own published tests, in cargo's registry, so nothing is
 /// downloaded or copied into this repo. Both of its conformance rules for
-/// NFC, through `take`.
+/// NFC, through `take`. Not on phones, whose tests can't see the registry:
+/// the computers' run it, on the same code.
+#[cfg(not(phone))]
 #[test]
 fn unicodes_own_test_of_nfc_passes() {
     let path = unpacked("icu_normalizer").join("tests/data/NormalizationTest.txt");
