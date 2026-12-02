@@ -8,6 +8,7 @@
 import 'package:flutter/material.dart';
 
 import 'core.dart';
+import 'secret_copy.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -203,26 +204,29 @@ class _SecretFieldState extends State<_SecretField> {
   bool hidden = true;
 
   @override
-  Widget build(BuildContext context) => TextField(
-    controller: widget.controller,
-    obscureText: hidden,
-    enabled: widget.enabled,
-    autofocus: widget.autofocus,
-    enableSuggestions: false,
-    autocorrect: false,
-    enableIMEPersonalizedLearning: false,
-    onSubmitted: (_) => widget.onSubmitted(),
-    decoration: InputDecoration(
-      labelText: widget.label,
-      helperText: widget.helper,
-      errorText: widget.error,
-      errorMaxLines: 3,
-      suffixIcon: IconButton(
-        tooltip: hidden ? 'Show' : 'Hide',
-        icon: Icon(
-          hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+  Widget build(BuildContext context) => SecretCopy(
+    child: TextField(
+      controller: widget.controller,
+      obscureText: hidden,
+      contextMenuBuilder: SecretCopy.menu,
+      enabled: widget.enabled,
+      autofocus: widget.autofocus,
+      enableSuggestions: false,
+      autocorrect: false,
+      enableIMEPersonalizedLearning: false,
+      onSubmitted: (_) => widget.onSubmitted(),
+      decoration: InputDecoration(
+        labelText: widget.label,
+        helperText: widget.helper,
+        errorText: widget.error,
+        errorMaxLines: 3,
+        suffixIcon: IconButton(
+          tooltip: hidden ? 'Show' : 'Hide',
+          icon: Icon(
+            hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+          ),
+          onPressed: () => setState(() => hidden = !hidden),
         ),
-        onPressed: () => setState(() => hidden = !hidden),
       ),
     ),
   );

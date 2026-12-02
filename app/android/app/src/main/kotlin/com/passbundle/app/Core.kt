@@ -86,7 +86,9 @@ object Core {
 
     /**
      * An item's value for the clipboard, as [value], but never a secret the
-     * person's shared folder hides from them (null then too).
+     * person's shared folder hides from them (null then too). With an empty
+     * id, "typed" is what the person selected in a secret field they showed
+     * (secret_copy.dart), which the core hands over once.
      */
     @JvmStatic external fun copyValue(account: String, id: String, what: String): ByteArray?
 

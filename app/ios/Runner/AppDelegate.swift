@@ -517,9 +517,10 @@ enum Platform {
     (call.arguments as? [String: Any])?["account"] as? String ?? ""
   }
 
-  /// Puts an item's value on the pasteboard for this device only (not
-  /// Universal Clipboard). Secrets expire after 30 seconds, which iOS
-  /// enforces even if the app is suspended; a username stays.
+  /// Puts an item's value, or what the person selected in a secret field
+  /// they showed ("typed", with no id), on the pasteboard for this device
+  /// only (not Universal Clipboard). Secrets expire after 30 seconds, which
+  /// iOS enforces even if the app is suspended; a username stays.
   static func copy(account: String, id: String, what: String) -> Bool {
     var length = 0
     let bytes = pb_secret(account, id, what, &length)

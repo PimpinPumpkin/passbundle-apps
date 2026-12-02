@@ -13,6 +13,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'core.dart';
+import 'secret_copy.dart';
 import 'theme.dart';
 import 'two_step.dart';
 import 'widgets.dart';
@@ -363,29 +364,34 @@ class _SsoUnlockScreenState extends State<SsoUnlockScreen> {
         widget.email,
         detail: Uri.tryParse(widget.server)?.host ?? widget.server,
       ),
-      TextField(
-        key: const ValueKey('sso-master-password'),
-        controller: password,
-        obscureText: hidden,
-        autofocus: !isPhone,
-        enabled: !working,
-        enableSuggestions: false,
-        autocorrect: false,
-        enableIMEPersonalizedLearning: false,
-        onSubmitted: (_) => _unlock(),
-        decoration: InputDecoration(
-          labelText: 'Master password',
-          helperText:
-              'Single sign-on signed you in. Your master password unlocks your vault.',
-          helperMaxLines: 3,
-          errorText: error,
-          errorMaxLines: 4,
-          suffixIcon: IconButton(
-            tooltip: hidden ? 'Show' : 'Hide',
-            icon: Icon(
-              hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+      SecretCopy(
+        child: TextField(
+          key: const ValueKey('sso-master-password'),
+          controller: password,
+          obscureText: hidden,
+          contextMenuBuilder: SecretCopy.menu,
+          autofocus: !isPhone,
+          enabled: !working,
+          enableSuggestions: false,
+          autocorrect: false,
+          enableIMEPersonalizedLearning: false,
+          onSubmitted: (_) => _unlock(),
+          decoration: InputDecoration(
+            labelText: 'Master password',
+            helperText:
+                'Single sign-on signed you in. Your master password unlocks your vault.',
+            helperMaxLines: 3,
+            errorText: error,
+            errorMaxLines: 4,
+            suffixIcon: IconButton(
+              tooltip: hidden ? 'Show' : 'Hide',
+              icon: Icon(
+                hidden
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+              ),
+              onPressed: () => setState(() => hidden = !hidden),
             ),
-            onPressed: () => setState(() => hidden = !hidden),
           ),
         ),
       ),

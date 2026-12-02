@@ -22,6 +22,7 @@ import 'accounts.dart';
 import 'core.dart';
 import 'device_sign_in.dart';
 import 'new_device.dart';
+import 'secret_copy.dart';
 import 'sso.dart';
 import 'theme.dart';
 import 'two_step.dart';
@@ -703,28 +704,31 @@ class _SignInScreenState extends State<SignInScreen> {
           ),
         ),
         const SizedBox(height: 12),
-        TextField(
-          controller: password,
-          obscureText: hidden,
-          enabled: !working,
-          enableSuggestions: false,
-          autocorrect: false,
-          enableIMEPersonalizedLearning: false,
-          onSubmitted: (_) => signIn(),
-          decoration: InputDecoration(
-            labelText: 'Master password',
-            errorText: error,
-            // Room for the longest: a role that needs two-step login set
-            // up in the web vault first, with its address.
-            errorMaxLines: 6,
-            suffixIcon: IconButton(
-              tooltip: hidden ? 'Show' : 'Hide',
-              icon: Icon(
-                hidden
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
+        SecretCopy(
+          child: TextField(
+            controller: password,
+            obscureText: hidden,
+            contextMenuBuilder: SecretCopy.menu,
+            enabled: !working,
+            enableSuggestions: false,
+            autocorrect: false,
+            enableIMEPersonalizedLearning: false,
+            onSubmitted: (_) => signIn(),
+            decoration: InputDecoration(
+              labelText: 'Master password',
+              errorText: error,
+              // Room for the longest: a role that needs two-step login set
+              // up in the web vault first, with its address.
+              errorMaxLines: 6,
+              suffixIcon: IconButton(
+                tooltip: hidden ? 'Show' : 'Hide',
+                icon: Icon(
+                  hidden
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                ),
+                onPressed: () => setState(() => hidden = !hidden),
               ),
-              onPressed: () => setState(() => hidden = !hidden),
             ),
           ),
         ),
@@ -898,19 +902,22 @@ class _SignInScreenState extends State<SignInScreen> {
         decoration: const InputDecoration(labelText: 'Name (optional)'),
       ),
       const SizedBox(height: 12),
-      TextField(
-        controller: password,
-        obscureText: hidden,
-        enabled: !working,
-        enableSuggestions: false,
-        autocorrect: false,
-        enableIMEPersonalizedLearning: false,
-        onChanged: (_) => judge(),
-        decoration: InputDecoration(
-          labelText: 'Master password',
-          helperText: 'At least 12 characters',
-          errorText: formErrors['password'],
-          suffixIcon: _hideButton(),
+      SecretCopy(
+        child: TextField(
+          controller: password,
+          obscureText: hidden,
+          contextMenuBuilder: SecretCopy.menu,
+          enabled: !working,
+          enableSuggestions: false,
+          autocorrect: false,
+          enableIMEPersonalizedLearning: false,
+          onChanged: (_) => judge(),
+          decoration: InputDecoration(
+            labelText: 'Master password',
+            helperText: 'At least 12 characters',
+            errorText: formErrors['password'],
+            suffixIcon: _hideButton(),
+          ),
         ),
       ),
       if (strength case final judged?)
@@ -919,16 +926,19 @@ class _SignInScreenState extends State<SignInScreen> {
           word: judged['word'] as String? ?? 'weak',
         ),
       const SizedBox(height: 12),
-      TextField(
-        controller: confirm,
-        obscureText: hidden,
-        enabled: !working,
-        enableSuggestions: false,
-        autocorrect: false,
-        enableIMEPersonalizedLearning: false,
-        decoration: InputDecoration(
-          labelText: 'Master password again',
-          errorText: formErrors['confirm'],
+      SecretCopy(
+        child: TextField(
+          controller: confirm,
+          obscureText: hidden,
+          contextMenuBuilder: SecretCopy.menu,
+          enabled: !working,
+          enableSuggestions: false,
+          autocorrect: false,
+          enableIMEPersonalizedLearning: false,
+          decoration: InputDecoration(
+            labelText: 'Master password again',
+            errorText: formErrors['confirm'],
+          ),
         ),
       ),
       const SizedBox(height: 12),
@@ -1359,57 +1369,63 @@ class _UnlockScreenState extends State<UnlockScreen> {
         detail: Uri.tryParse(widget.server)?.host ?? widget.server,
       ),
       if (usingPin)
-        TextField(
-          key: const ValueKey('unlock-pin'),
-          controller: pin,
-          focusNode: pinFocus,
-          obscureText: hidden,
-          autofocus: !isPhone,
-          enabled: !working,
-          enableSuggestions: false,
-          autocorrect: false,
-          enableIMEPersonalizedLearning: false,
-          onSubmitted: (_) => unlockWithPin(),
-          decoration: InputDecoration(
-            labelText: 'PIN',
-            errorText: error,
-            errorMaxLines: 3,
-            suffixIcon: IconButton(
-              tooltip: hidden ? 'Show' : 'Hide',
-              icon: Icon(
-                hidden
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
+        SecretCopy(
+          child: TextField(
+            key: const ValueKey('unlock-pin'),
+            controller: pin,
+            focusNode: pinFocus,
+            obscureText: hidden,
+            contextMenuBuilder: SecretCopy.menu,
+            autofocus: !isPhone,
+            enabled: !working,
+            enableSuggestions: false,
+            autocorrect: false,
+            enableIMEPersonalizedLearning: false,
+            onSubmitted: (_) => unlockWithPin(),
+            decoration: InputDecoration(
+              labelText: 'PIN',
+              errorText: error,
+              errorMaxLines: 3,
+              suffixIcon: IconButton(
+                tooltip: hidden ? 'Show' : 'Hide',
+                icon: Icon(
+                  hidden
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                ),
+                onPressed: () => setState(() => hidden = !hidden),
               ),
-              onPressed: () => setState(() => hidden = !hidden),
             ),
           ),
         )
       else
-        TextField(
-          controller: password,
-          focusNode: passwordFocus,
-          obscureText: hidden,
-          // On a phone, once it's known there's no biometric prompt to come.
-          autofocus: !isPhone,
-          enabled: !working,
-          enableSuggestions: false,
-          autocorrect: false,
-          enableIMEPersonalizedLearning: false,
-          onSubmitted: (_) => unlock(),
-          decoration: InputDecoration(
-            labelText: 'Master password',
-            errorText: error,
-            // Room for why a PIN was turned off, and what to do, in full.
-            errorMaxLines: 3,
-            suffixIcon: IconButton(
-              tooltip: hidden ? 'Show' : 'Hide',
-              icon: Icon(
-                hidden
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
+        SecretCopy(
+          child: TextField(
+            controller: password,
+            focusNode: passwordFocus,
+            obscureText: hidden,
+            contextMenuBuilder: SecretCopy.menu,
+            // On a phone, once it's known there's no biometric prompt to come.
+            autofocus: !isPhone,
+            enabled: !working,
+            enableSuggestions: false,
+            autocorrect: false,
+            enableIMEPersonalizedLearning: false,
+            onSubmitted: (_) => unlock(),
+            decoration: InputDecoration(
+              labelText: 'Master password',
+              errorText: error,
+              // Room for why a PIN was turned off, and what to do, in full.
+              errorMaxLines: 3,
+              suffixIcon: IconButton(
+                tooltip: hidden ? 'Show' : 'Hide',
+                icon: Icon(
+                  hidden
+                      ? Icons.visibility_outlined
+                      : Icons.visibility_off_outlined,
+                ),
+                onPressed: () => setState(() => hidden = !hidden),
               ),
-              onPressed: () => setState(() => hidden = !hidden),
             ),
           ),
         ),
