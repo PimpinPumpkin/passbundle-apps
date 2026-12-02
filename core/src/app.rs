@@ -55,6 +55,13 @@ mod sso_tests;
 /// What `copy` copies for a Send's link, with the Send's id.
 pub const SEND_LINK: &str = "sendLink";
 
+/// What a phone's own copying asks for, with no id, to copy what the person
+/// selected in a secret field they showed (`keep_typed`, `take_typed`).
+pub const TYPED: &str = "typed";
+
+/// Why there's nothing to copy from a field: nothing in it is selected.
+pub const NOTHING_SELECTED: &str = "nothing is selected to copy";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum State {
     /// Nothing kept: sign in. The server and email of the last account, if any.
@@ -214,6 +221,13 @@ pub struct App {
     /// `GENERATOR_HISTORY` of them. In memory only, forgotten (and wiped)
     /// when the vault locks.
     generator_history: Vec<(Zeroizing<String>, u64)>,
+    /// What the person selected in a secret field they showed (a password
+    /// in the editor, the master password, a PIN), for that field's Copy
+    /// and Cut (docs/core.md, "Memory"): copied as any secret, never put in
+    /// the generator's history, and wiped once copied (`copy_typed`, or a
+    /// phone's own copying through `take_typed`). Forgotten when the vault
+    /// locks, as `generated` is.
+    typed: Option<Zeroizing<String>>,
     /// Websites' icons, in memory while the vault is open (icons.rs).
     icons: crate::icons::Cache,
     /// Counts each time the icons are emptied (locking, signing out,
@@ -398,6 +412,7 @@ impl App {
             history: None,
             generated: None,
             generator_history: Vec::new(),
+            typed: None,
             icons: crate::icons::Cache::default(),
             icon_session: 0,
             sign_in_requests: None,
@@ -1694,6 +1709,37 @@ impl App {
         self.generator_history.clear();
     }
 
+    /// Keeps what the person selected in a secret field they showed, for a
+    /// phone's own copying to take (`take_typed`, through `TYPED`), in
+    /// place of anything kept before. Locked or signed out too: the master
+    /// password's and a PIN's fields are on the lock and sign-in screens. It
+    /// isn't the generator's, so it never goes in its history.
+    pub fn keep_typed(&mut self, selected: &str) -> Result<()> {
+        self.typed = None;
+        if selected.is_empty() {
+            return Err(Error::Refused(NOTHING_SELECTED));
+        }
+        self.typed = Some(Zeroizing::new(selected.to_owned()));
+        Ok(())
+    }
+
+    /// What `keep_typed` kept, once: it's no longer kept after this, and
+    /// is wiped when what's handed back is dropped.
+    pub fn take_typed(&mut self) -> Result<Zeroizing<String>> {
+        self.typed.take().ok_or(Error::Refused(NOTHING_SELECTED))
+    }
+
+    /// Copies what the person selected in a secret field they showed, as a
+    /// secret (`clipboard::copy_secret`: kept out of clipboard history and
+    /// the cloud clipboard, on this Mac only, and cleared after 30 seconds),
+    /// and wipes it, copied or not. On a computer; a phone's own copying
+    /// takes it instead (`keep_typed`).
+    pub fn copy_typed(&mut self, selected: &str) -> Result<()> {
+        self.keep_typed(selected)?;
+        let typed = self.take_typed()?;
+        clipboard::copy_secret(&typed, clipboard::CLEAR_AFTER)
+    }
+
     pub fn set_preferences(&mut self, preferences: Preferences) -> Result<()> {
         preferences.check()?;
         self.store.save_preferences(&preferences)?;
@@ -1788,6 +1834,7 @@ impl App {
         self.history = None;
         self.generated = None;
         self.generator_history.clear();
+        self.typed = None;
         self.forget_icons();
         self.vault = None;
         self.session = None;

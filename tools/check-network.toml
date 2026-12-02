@@ -1,0 +1,255 @@
+# What in the apps can reach the network, and why. tools/check-network.py
+# fails CI if it finds anything else, or if something here isn't used
+# anymore. Its header says what it looks for and what it can't see, and
+# docs/core.md in the meta repo ("One way out to the network") how to add to
+# this.
+#
+# Each entry is a file, the names of what it may use
+# (tools/check-network.py --found prints them), and why. " (tests)" after a
+# name means only in a Rust file's tests, which no build of the app has.
+
+# What the apps and the agent ship, and the recorder in test builds.
+
+["core/Cargo.toml"]
+uses = [
+    "dependency rustls-platform-verifier",
+    "dependency ureq",
+    "dev-dependency tiny_http",
+    "windows-sys feature Win32_Networking_WindowsWebServices",
+]
+why = "ureq is the core's HTTP library, used only in src/net.rs. rustls-platform-verifier, which ureq uses to have the OS check certificates, is here for Android, where it's set up first (src/android.rs). The part of Windows' API is WebAuthn's (src/security_key/windows.rs). tiny_http is the tests' stand-in servers."
+
+["core/src/net.rs"]
+uses = ["ureq"]
+why = "The core's one way out: every HTTP client it has, each with its purpose."
+
+["core/src/net/recorder.rs"]
+uses = ["std::net::IpAddr", "ureq"]
+why = "Only in test builds (the test-hooks feature): ureq's resolver, connector, and connections, to write down and refuse what they'd reach. It reads addresses to know which need no lookup."
+
+["core/src/sso.rs"]
+uses = [
+    "std::net::IpAddr (tests)",
+    "std::net::Ipv4Addr",
+    "std::net::TcpListener",
+    "std::net::TcpStream",
+    "std::net::TcpStream (tests)",
+]
+why = "Single sign-on on computers: a listener on 127.0.0.1 for the browser's answer, open only while someone signs in. It takes connections, and never makes one. Its tests connect to it."
+
+["core/src/matching.rs"]
+uses = ["std::net::IpAddr"]
+why = "Only reads IP addresses, to match websites."
+
+["core/src/security_key/webauthn.rs"]
+uses = ["std::net::Ipv4Addr"]
+why = "Only reads IP addresses, which can't be a security key's site."
+
+["core/src/android.rs"]
+uses = ["rustls_platform_verifier"]
+why = "Gives the OS's certificate checks the app's context. No request of its own (the OS's checks may make some)."
+
+["core/src/security_key/windows.rs"]
+uses = ["windows_sys::Win32::Networking::WindowsWebServices"]
+why = "Windows' own window for a security key, when signing in with one. WebAuthn is in Windows' networking API, but the core sends nothing with it. Windows itself may use the network if the person picks a phone there."
+
+["agent/Cargo.toml"]
+uses = ["dependency ureq", "dev-dependency tiny_http"]
+why = "ureq is for the update task (src/update.rs). tiny_http is its tests' stand-in for the update site."
+
+["agent/src/update.rs"]
+uses = ["ureq"]
+why = "The agent's update task, on Windows where an RMM installed it: the update site, with a client of its own that uses the OS's TLS. The agent doesn't link the core."
+
+["app/macos/Runner/Updater.swift"]
+uses = ["NSDictionary(contentsOf:)", "String(contentsOf:)", "URLSession"]
+why = "The Mac's updater: GitHub, over HTTPS, with each redirect checked. What it reads with contentsOf are files on this Mac: an app's Info.plist and, in debug builds, where a test's releases are."
+
+["app/macos/Runner/MainFlutterWindow.swift"]
+uses = ["ASWebAuthenticationSession"]
+why = "Duo at sign-in, in the system's sign-in window: Duo's page and the server's."
+
+["app/macos/Runner/TouchID.swift"]
+uses = ["Data(contentsOf:)"]
+why = "Reads this Mac's file with the sealed key, never a web address."
+
+["app/ios/Runner/AppDelegate.swift"]
+uses = ["ASWebAuthenticationSession"]
+why = "Duo and single sign-on at sign-in, in the system's sign-in sheets: Duo's page, the server's, and the organization's sign-in."
+
+["app/android/app/src/main/kotlin/com/passbundle/app/update/Updater.kt"]
+uses = ["HttpURLConnection", "URLConnection", "java.net.URL", "openConnection"]
+why = "Android's updater: GitHub, over HTTPS, refused if it ends at another host."
+
+["app/android/app/src/main/kotlin/com/passbundle/app/Push.kt"]
+uses = ["org.unifiedpush"]
+why = "Push, for an account: asks the phone's distributor app to register. The distributor makes its own connection. The core tells the server."
+
+["app/android/app/build.gradle.kts"]
+uses = [
+    "dependency org.rustls:rustls-platform-verifier",
+    "dependency org.unifiedpush.android:connector",
+]
+why = "UnifiedPush's connector (Push.kt), which talks to the distributor app, and the Kotlin half of rustls-platform-verifier, for the OS's certificate checks."
+
+# Tests and tools, which no release has.
+
+["core/src/server.rs"]
+uses = ["std::net::TcpListener (tests)"]
+why = "Tests: stand-ins for the server, on this computer."
+
+["core/src/updates/fetch.rs"]
+uses = ["std::net::TcpListener (tests)", "tiny_http (tests)"]
+why = "Tests: stand-ins for GitHub, on this computer."
+
+["core/src/updates/tests.rs"]
+uses = ["tiny_http (tests)"]
+why = "Tests: a stand-in for GitHub, on this computer."
+
+["core/src/app.rs"]
+uses = ["tiny_http (tests)"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/src/app/sso_tests.rs"]
+uses = ["std::net::TcpStream (tests)", "tiny_http (tests)"]
+why = "Tests: a stand-in for the server, and the browser's answer to the listener, on this computer."
+
+["core/src/device_signin.rs"]
+uses = ["tiny_http (tests)"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/src/push.rs"]
+uses = ["tiny_http (tests)"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/tests/browser_import.rs"]
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/tests/bulk.rs"]
+uses = ["std::net::TcpListener", "tiny_http"]
+why = "Tests: stand-ins for the server, and a port with nothing there, on this computer."
+
+["core/tests/card_policy.rs"]
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/tests/network.rs"]
+uses = ["std::net::SocketAddr", "std::net::TcpListener", "tiny_http"]
+why = "Tests of the recorder: stand-ins, and a port that must not be reached, on this computer."
+
+["core/tests/network_proxy.rs"]
+uses = ["std::net::TcpListener"]
+why = "Tests of the recorder: stand-ins for proxies, on this computer."
+
+["core/tests/pin.rs"]
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/tests/recovery_at_unlock.rs"]
+uses = ["std::net::TcpListener", "tiny_http"]
+why = "Tests: a stand-in for the server, and a port with nothing there, on this computer."
+
+["core/tests/saving.rs"]
+uses = ["std::net::TcpListener", "tiny_http"]
+why = "Tests: a stand-in for the server, and a port with nothing there, on this computer."
+
+["core/tests/sealed_session.rs"]
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/tests/server.rs"]
+uses = ["ureq"]
+why = "Tests against a real server on this computer: what another device, a Send's recipient, or the browser asks it, and the stand-in for Entra."
+
+["core/tests/support/attachment.rs"]
+uses = ["ureq"]
+why = "Tests: uploads a file to the test's server as the other apps do."
+
+["core/tests/support/losing_proxy.rs"]
+uses = ["std::net::TcpListener", "std::net::TcpStream"]
+why = "Tests of imports: a proxy on this computer, between the core and a stand-in or test server on it, that loses the answers or requests a test says."
+
+["core/tests/support/stand_in.rs"]
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["agent/tests/update.rs"]
+uses = ["std::net::TcpListener", "tiny_http"]
+why = "Tests: stand-ins for the update site, on this computer."
+
+["app/integration_test/phone_test.dart"]
+uses = ["HttpClient", "HttpServer"]
+why = "Tests on a phone: a server whose certificate must be refused, and what another device asks the test's server."
+
+["app/test/sso_test.dart"]
+uses = ["HttpClient", "HttpServer"]
+why = "Tests: a stand-in for the server, and the browser's answer to the listener, on this computer."
+
+["app/android/autofilltest/src/main/kotlin/com/passbundle/autofilltest/WebSignInActivity.kt"]
+uses = ["WebView", "android.webkit"]
+why = "The test app for autofill: a web view whose page it serves itself, with nothing from the network."
+
+["app/ios/AutoFillTests/AutoFillTests.swift"]
+uses = ["Data(contentsOf:)", "String(contentsOf:)"]
+why = "Tests: reads the sample vault's files."
+
+["tools/mac-touch-id-test/main.swift"]
+uses = ["Data(contentsOf:)"]
+why = "A test: reads the vectors' files."
+
+["tools/mac-update-test/main.swift"]
+uses = ["NSDictionary(contentsOf:)"]
+why = "A test: reads an app's Info.plist."
+
+["app/test/archive_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/attachments_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/browser_import_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/launch_fixes_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/new_accounts_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/plain_errors_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/rough_edges_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/select_several_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/select_trash_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/send_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/transfer_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/two_step_nudge_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["app/test/two_step_server_test.dart"]
+uses = ["HttpServer"]
+why = "Tests: a stand-in for the server, on this computer."

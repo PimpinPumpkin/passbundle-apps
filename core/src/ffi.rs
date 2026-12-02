@@ -1651,9 +1651,27 @@ fn on_phone<T>(account: &str, call: impl FnOnce(&mut App) -> Option<T>) -> Optio
 /// (android.rs, or `pb_secret` for iOS's Swift): never a secret the
 /// person's shared folder hides from them (`App::value_to_copy`). None while
 /// locked, while a slow call has the app, or if there's nothing to copy.
+/// With no id and `TYPED`, what the person selected in a secret field
+/// (`typed_for_copy`).
 #[cfg(phone)]
 pub(crate) fn value_for_copy(account: &str, id: &str, what: &str) -> Option<Zeroizing<String>> {
+    if id.is_empty() && what == crate::app::TYPED {
+        return typed_for_copy(account);
+    }
     on_phone(account, |app| app.value_to_copy(id, what).ok())
+}
+
+/// What the person selected in a secret field they showed, as
+/// `pb_keep_typed` kept it, taken once (`App::take_typed`): it's wiped once
+/// the phone's native piece has it. Locked, or signed out on the sign-in
+/// screen ("" is the account being signed in to), as the master password's
+/// field is. None while a slow call has the app, or if nothing is kept.
+#[cfg(phone)]
+fn typed_for_copy(account: &str) -> Option<Zeroizing<String>> {
+    let mut guard = accounts_now()?;
+    let accounts = guard.as_mut()?;
+    lock_if_due(accounts);
+    accounts.app_kept(account)?.take_typed().ok()
 }
 
 /// An item's value for Android's autofill to fill (android.rs), or iOS's
@@ -1666,9 +1684,10 @@ pub(crate) fn value_for_fill(account: &str, id: &str, what: &str) -> Option<Zero
 }
 
 /// An item's value for the iOS app's Swift to put on the pasteboard
-/// ("username", "password", "totp", "notes", or "field:<index>"), as UTF-8
-/// bytes, without passing through Dart; null while locked or busy, or if
-/// there's nothing to copy. `len` gets its length. Free it with
+/// ("username", "password", "totp", "notes", or "field:<index>"; or, with
+/// no id, "typed": what the person selected in a secret field, taken once),
+/// as UTF-8 bytes, without passing through Dart; null while locked or busy,
+/// or if there's nothing to copy. `len` gets its length. Free it with
 /// `pb_free_secret`, which wipes it first.
 ///
 /// # Safety
@@ -4966,6 +4985,41 @@ pub unsafe extern "C" fn pb_keep_generated(
     let account = text(account);
     let shown = Zeroizing::new(text(shown));
     with_app(&account, |app| done(app.keep_generated(&shown)))
+}
+
+/// Copies what the person selected in a secret field they showed (a
+/// password in the editor, the master password, a PIN), as a secret:
+/// `App::copy_typed`, which wipes it once copied and never puts it in the
+/// generator's history: `{ok}`, or why not. On a computer; a phone copies
+/// it through its own native piece (`pb_keep_typed`).
+///
+/// # Safety
+/// Every pointer is null or a NUL-terminated UTF-8 string, valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_copy_typed(
+    account: *const c_char,
+    selected: *const c_char,
+) -> *mut c_char {
+    let account = text(account);
+    let selected = Zeroizing::new(text(selected));
+    with_app(&account, |app| done(app.copy_typed(&selected)))
+}
+
+/// Keeps what the person selected in a secret field they showed for a
+/// phone's native piece to copy, which asks for it as `copy` asks for an
+/// item's values, with no id and `TYPED` (`value_for_copy`), and takes it
+/// once (`App::keep_typed`): `{ok}`, or why not.
+///
+/// # Safety
+/// Every pointer is null or a NUL-terminated UTF-8 string, valid for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_keep_typed(
+    account: *const c_char,
+    selected: *const c_char,
+) -> *mut c_char {
+    let account = text(account);
+    let selected = Zeroizing::new(text(selected));
+    with_app(&account, |app| done(app.keep_typed(&selected)))
 }
 
 /// The generator's history (`App::generator_history`): what it made that the

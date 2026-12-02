@@ -78,8 +78,9 @@ pub fn value<'caller>(
 
 /// An item's value for the clipboard ("username", "password", "totp",
 /// "notes", or "field:<index>"), as `value` gives it, but never a secret
-/// the person's shared folder hides from them; null then too. It goes from
-/// here to the clipboard without passing through Dart.
+/// the person's shared folder hides from them; null then too. With no id,
+/// "typed" is what the person selected in a secret field, taken once. It
+/// goes from here to the clipboard without passing through Dart.
 #[cfg(feature = "ffi")]
 #[jni_mangle("com.passbundle.app.Core")]
 pub fn copy_value<'caller>(

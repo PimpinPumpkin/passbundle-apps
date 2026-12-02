@@ -7,13 +7,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use ureq::tls::{RootCerts, TlsConfig};
-use ureq::Agent;
 use zeroize::Zeroizing;
 
 use crate::crypto::{EncString, SymmetricKey};
 use crate::error::{BadAddress, Error, NoNewAccounts, Result};
 use crate::kdf::{normalize_email, Kdf, MasterKey, Prelogin};
+use crate::net::{self, RootCerts};
 use crate::new_device::{self, Held};
 use crate::sso;
 use crate::two_step::Offer;
@@ -403,7 +402,7 @@ const ATTACHMENT_TIME: Duration = Duration::from_secs(30 * 60);
 
 /// An attachment's file to fetch (`Server::attachment_download`).
 pub struct Download {
-    agent: Agent,
+    agent: net::Client,
     url: String,
 }
 
@@ -447,7 +446,7 @@ const UPLOAD_ANSWER_TIME: Duration = Duration::from_secs(5 * 60);
 /// session, or the app, so the file can travel while the app does other
 /// things, as a `Download` does.
 pub struct Upload {
-    agent: Agent,
+    agent: net::Client,
     url: String,
     auth: Zeroizing<String>,
     file_name: String,
@@ -532,7 +531,7 @@ impl Upload {
             .timeout_recv_response(Some(UPLOAD_ANSWER_TIME))
             .timeout_recv_body(Some(Duration::from_secs(30)))
             .build()
-            .send(ureq::SendBody::from_reader(&mut body));
+            .send(net::SendBody::from_reader(&mut body));
         if body.canceled {
             return Err(Error::Canceled);
         }
@@ -587,7 +586,7 @@ fn file_refusal(error: Error) -> Error {
 #[derive(Clone)]
 pub struct Server {
     base: String,
-    agent: Agent,
+    agent: net::Client,
     device: Device,
 }
 
@@ -769,18 +768,6 @@ pub fn trust_only_for_tests(pem: &[u8]) {
 /// that doesn't say gets no SSH keys at all.
 pub const CLIENT_VERSION: &str = "2026.8.0";
 
-/// Says which client version's format the core reads, on every call.
-fn client_version(
-    mut request: ureq::http::Request<ureq::SendBody>,
-    next: ureq::middleware::MiddlewareNext,
-) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    request.headers_mut().insert(
-        "Bitwarden-Client-Version",
-        ureq::http::HeaderValue::from_static(CLIENT_VERSION),
-    );
-    next.handle(request)
-}
-
 impl Server {
     pub fn new(url: &str, device: Device) -> Result<Server> {
         #[cfg(feature = "test-trust")]
@@ -796,7 +783,7 @@ impl Server {
     /// such as the `interop` example; never the app's.
     #[cfg(feature = "test-trust")]
     pub fn new_trusting(url: &str, device: Device, pem: &[u8]) -> Result<Server> {
-        let cert = ureq::tls::Certificate::from_pem(pem)
+        let cert = net::Certificate::from_pem(pem)
             .map_err(|e| Error::Malformed(format!("a certificate the core can't read ({e})")))?;
         Self::build(
             url,
@@ -831,15 +818,7 @@ impl Server {
         // A server reached over HTTPS is only ever left for HTTPS: no
         // redirect, or link it gives, goes to plain HTTP. (Plain HTTP is
         // only for a server on this computer, `allowed`.)
-        let agent = Agent::config_builder()
-            .https_only(base.starts_with("https://"))
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .user_agent(format!("PassBundle/{}", crate::version()))
-            .tls_config(TlsConfig::builder().root_certs(roots).build())
-            .middleware(client_version)
-            .build()
-            .into();
+        let agent = net::account_server(base.starts_with("https://"), roots);
         Ok(Server {
             base,
             agent,
@@ -854,7 +833,7 @@ impl Server {
     /// Reads an answer: the body on success, the server's words otherwise.
     fn answer(
         &self,
-        response: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        response: std::result::Result<net::http::Response<net::Body>, net::Error>,
     ) -> Result<(u16, Value)> {
         let mut response = response.map_err(|e| Error::unreached(&self.base, &e))?;
         let status = response.status().as_u16();

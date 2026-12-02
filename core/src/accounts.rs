@@ -712,7 +712,10 @@ impl Accounts {
         }
     }
 
-    fn app_kept(&mut self, id: &str) -> Option<&mut App> {
+    /// An account's app, if it's here, without making one (`app` makes
+    /// one for ""): one signed in, or for "" the account being signed in
+    /// to, if one is.
+    pub(crate) fn app_kept(&mut self, id: &str) -> Option<&mut App> {
         if id.is_empty() {
             return self.adding.as_mut();
         }

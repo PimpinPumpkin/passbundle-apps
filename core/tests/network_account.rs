@@ -1,0 +1,395 @@
+//! The check on the network check (docs/core.md, "One way out to the
+//! network"): an account signs in, syncs, and makes every kind of request
+//! the core can make to its server, and each is written down with its
+//! purpose. Without that, an empty record from a local vault would prove
+//! nothing. Only with the test-hooks feature. Every test here holds a
+//! recorder while it uses the network, as a recorder is the whole program's.
+#![cfg(all(
+    feature = "test-hooks",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use passbundle_core::app::{App, Step as SignInStep};
+use passbundle_core::asset_links;
+use passbundle_core::crypto::EncString;
+use passbundle_core::health::OwnCounts;
+use passbundle_core::net::recorder::{Contact, Mode, Recorder, Step};
+use passbundle_core::net::Purpose;
+use passbundle_core::secrets::MemorySecretStore;
+use passbundle_core::server::{Device, Server, Session, SignIn};
+use passbundle_core::signup::NewAccount;
+use passbundle_core::store::Store;
+use passbundle_core::updates::{self, bundle::Installed, fetch, Context, Source};
+use passbundle_core::vault::ItemDraft;
+use serde_json::{json, Value};
+
+#[path = "support/stand_in.rs"]
+mod stand_in;
+use stand_in::{core_vectors, Asked, Sample, MAIL, ORG};
+
+const EMAIL: &str = "ana.lopez@example.test";
+
+/// What the sign-ins below and the calls with two parts need answered.
+/// Nothing else is read here, so anything will do, other than what the
+/// app's own sync and saves need, which the stand-in answers as it does.
+fn answers(method: &str, path: &str) -> Option<(u16, Value)> {
+    let v = core_vectors();
+    let account = &v["account"]["pbkdf2"];
+    let answer = match (method, path) {
+        ("POST", "/identity/accounts/prelogin") => account["prelogin"].clone(),
+        ("POST", "/identity/connect/token") => json!({
+            "access_token": "a.b.c", "expires_in": 3600, "refresh_token": "next",
+            "token_type": "Bearer", "Key": account["protectedUserKey"],
+        }),
+        ("GET", "/api/config") => json!({ "version": "2026.8.0" }),
+        ("POST", "/identity/accounts/register/send-verification-email") => json!("a.b.c"),
+        ("POST", "/api/auth-requests") => json!({ "id": "request-1" }),
+        ("POST", "/api/sends/file/v2") => json!({
+            "fileUploadType": 0,
+            "sendResponse": { "id": "send-1", "type": 1, "file": { "id": "file-1" } },
+        }),
+        ("POST", p) if p.ends_with("/attachment/v2") => {
+            json!({ "fileUploadType": 0, "attachmentId": "file-1" })
+        }
+        ("GET", p) if p.ends_with("/attachment/file-1") => json!({ "url": "/files/file-1" }),
+        (_, p) if p.starts_with("/api/sync") => return None,
+        ("POST", "/api/ciphers" | "/api/folders") => return None,
+        _ => json!({}),
+    };
+    Some((200, answer))
+}
+
+/// `answers`, but signing in gets this instead.
+fn signing_in(answer: Value) -> impl Fn(&str, &str) -> Option<(u16, Value)> {
+    move |method, path| match path {
+        "/identity/connect/token" => Some((400, answer.clone())),
+        _ => answers(method, path),
+    }
+}
+
+/// Every path server.rs asks for, as its parts, with `{}` for what it fills
+/// in, read from its code.
+fn paths() -> BTreeSet<Vec<String>> {
+    // Windows' git gives the source Windows' line endings.
+    let code = include_str!("../src/server.rs").replace("\r\n", "\n");
+    let (code, _) = code.split_once("\n#[cfg(test)]\nmod tests {").unwrap();
+    code.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.split('"').skip(1).step_by(2))
+        .filter(|text| {
+            ["/api/", "/identity/", "/icons/"]
+                .iter()
+                .any(|start| text.starts_with(start))
+        })
+        .map(|path| {
+            parts(path)
+                .map(|part| if part.contains('{') { "{}" } else { part })
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+fn parts(path: &str) -> impl Iterator<Item = &str> {
+    path.split('?').next().unwrap().split('/')
+}
+
+/// The path in the code a request was for: the one with the fewest parts
+/// filled in that fits, so `/api/ciphers/move` isn't `/api/ciphers/{}`.
+fn path_of(asked: &str, paths: &BTreeSet<Vec<String>>) -> Option<Vec<String>> {
+    let (_, path) = asked.split_once(' ').unwrap();
+    let asked: Vec<&str> = parts(path).collect();
+    paths
+        .iter()
+        .filter(|path| {
+            path.len() == asked.len() && path.iter().zip(&asked).all(|(p, a)| p == "{}" || p == a)
+        })
+        .min_by_key(|path| path.iter().filter(|part| *part == "{}").count())
+        .cloned()
+}
+
+/// Signs in to the stand-in as the app does, and the rest of what the app
+/// does itself: syncing, saving, locking, and refreshing the session.
+fn use_the_app(url: &str, password: &str) {
+    let dir =
+        std::env::temp_dir().join(format!("pb-core-network-{}", uuid::Uuid::new_v4().simple()));
+    let secrets = Arc::new(MemorySecretStore::default());
+    let mut app = App::open(Store::new(&dir), Box::new(secrets));
+    assert!(matches!(
+        app.sign_in(url, EMAIL, password),
+        Ok(SignInStep::Done)
+    ));
+    app.sync().unwrap();
+    let draft = ItemDraft {
+        name: "Recorded".into(),
+        ..ItemDraft::default()
+    };
+    assert!(app.save(None, &draft, &[]).unwrap().synced);
+    app.create_folder("Recorded").unwrap();
+    app.lock();
+    app.unlock(password).unwrap();
+    app.sync().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn signed_in(server: &Server, password: &str) -> Session {
+    match server.sign_in(EMAIL, password).unwrap() {
+        SignIn::Done(session) => session,
+        _ => panic!("the stand-in lets it in"),
+    }
+}
+
+/// Every call the core has to the account's server. Each one's answer is
+/// read by its own tests, so here it may be one the call refuses: that it
+/// was asked, and written down, is what counts.
+fn call_everything(server: &Server, session: &mut Session, password: &str) {
+    let some = || "thing-1".to_owned();
+    server.check().unwrap();
+    let account = NewAccount::make("new@example.test", None, password, None).unwrap();
+    server.register(&account).unwrap();
+    let _ = server.password_hint(EMAIL);
+    let _ = server.sso_identifier_for(EMAIL);
+    let _ = server.sso_prevalidate("acme");
+    let _ = server.known_device(EMAIL);
+    let _ = server.ask_to_sign_in(EMAIL, "key", "code");
+    let _ = server.sign_in_answer("request-1", "code");
+    server.refresh(session).unwrap();
+
+    let _ = server.sync(session);
+    let _ = server.settings(session);
+    let _ = server.save_settings(session, "2.a|b|c");
+    let _ = server.own_health_seen_by(session);
+    let counts = OwnCounts {
+        logins: 1,
+        weak: 0,
+        reused: 0,
+    };
+    let _ = server.report_own_health(session, &counts);
+    let _ = server.two_step_nudge(session);
+    let _ = server.dismiss_two_step_nudge(session);
+    let _ = server.organization_keys(session, ORG);
+    let wrapped = core_vectors()["keys"]["encryptedOrganizationKey"].clone();
+    let wrapped = EncString::parse(wrapped.as_str().unwrap()).unwrap();
+    let _ = server.enroll_in_recovery(session, ORG, "user-1", &wrapped);
+
+    let _ = server.save_item(session, None, json!({}), &[]);
+    let _ = server.save_item(session, None, json!({ "organizationId": ORG }), &[]);
+    let _ = server.save_item(session, Some(MAIL), json!({}), &[]);
+    let _ = server.import_items(session, &[], &[], &[]);
+    let _ = server.import_organization_items(session, ORG, &[], "folder-1", "2.a|b|c");
+    let _ = server.set_item_collections(session, MAIL, &[some()]);
+    let _ = server.set_favorite(session, MAIL, None, true);
+    let _ = server.set_archived(session, MAIL, true);
+    let _ = server.set_archived(session, MAIL, false);
+    let _ = server.item_history(session, MAIL);
+    let _ = server.delete_history(session, MAIL, Some("version-1"));
+    let _ = server.delete_history(session, MAIL, None);
+    let _ = server.trash_item(session, MAIL);
+    let _ = server.trash_items(session, &[some()]);
+    let _ = server.restore_items(session, &[some()]);
+    let _ = server.delete_items(session, &[some()]);
+    let _ = server.archive_items(session, &[some()], true);
+    let _ = server.archive_items(session, &[some()], false);
+    let _ = server.move_items(session, &[some()], None);
+    let _ = server.create_collection(session, ORG, "2.a|b|c");
+    let _ = server.create_folder(session, "2.a|b|c");
+    let _ = server.rename_folder(session, "folder-1", "2.a|b|c");
+    let _ = server.delete_folder(session, "folder-1");
+    let _ = server.icon("site.example.test");
+    let _ = server.change_password_uri("https://site.example.test", "site.example.test");
+
+    server.attachment(session, MAIL, "file-1").unwrap();
+    let (_, upload) = server
+        .start_attachment(session, MAIL, "2.a|b|c", "2.a|b|c", 4)
+        .unwrap();
+    upload.send(b"file", &mut |_| true).unwrap();
+    let _ = server.delete_attachment(session, MAIL, "file-1");
+
+    let _ = server.create_send(session, json!({}));
+    let file = json!({ "file": { "fileName": "2.a|b|c" } });
+    let (_, upload) = server.start_file_send(session, file, 4).unwrap();
+    upload.send(b"file", &mut |_| true).unwrap();
+    let _ = server.update_send(session, "send-1", json!({}));
+    let _ = server.remove_send_password(session, "send-1");
+    let _ = server.delete_send(session, "send-1");
+
+    let token = session.access_token.clone();
+    let _ = server.push_settings(&token);
+    let _ = server.register_push(&token, "https://push.example.test", "key", "auth");
+    let _ = server.unregister_push(&token);
+    let _ = server.pending_sign_in_requests(&token);
+    let _ = server.sign_in_request(session, "request-1");
+    let _ = server.answer_sign_in_request(session, "request-1", None);
+    let _ = server.waiting_new_devices(&token);
+    let _ = server.answer_new_device(session, "check-1", Some("42"));
+    let _ = server.answer_new_device(session, "check-1", None);
+}
+
+/// The new-device check, which holds a sign-in.
+fn wait_for_approval(url: &str, password: &str) {
+    let server = Server::new(url, Device::this_one("d")).unwrap();
+    let Ok(SignIn::NeedsApproval(mut pending)) = server.sign_in(EMAIL, password) else {
+        panic!("the stand-in holds it");
+    };
+    let _ = server.new_device_status(&mut pending);
+    let _ = server.new_device_email(&mut pending);
+}
+
+/// Two-step login with a code by email.
+fn ask_for_a_code(url: &str, password: &str) {
+    let server = Server::new(url, Device::this_one("d")).unwrap();
+    let Ok(SignIn::NeedsTwoFactor(pending)) = server.sign_in(EMAIL, password) else {
+        panic!("the stand-in asks for a second step");
+    };
+    server.send_email_code(&pending).unwrap();
+}
+
+/// An updater's settings for a stand-in for GitHub, with nothing installed.
+fn updater(url: &str, dir: &std::path::Path) -> Context {
+    Context {
+        source: Source::test(url),
+        keys: Vec::new(),
+        installed: Installed::at(&dir.join("passbundle")),
+        data_dir: dir.to_owned(),
+        os: "linux",
+        platform: "linux-x64",
+        trust_admin: false,
+    }
+}
+
+fn here(url: &str, purpose: Purpose) -> Contact {
+    let (host, port) = url["http://".len()..].split_once(':').unwrap();
+    Contact {
+        purpose,
+        step: Step::Connect,
+        host: host.into(),
+        port: port.parse().unwrap(),
+        proxy: None,
+    }
+}
+
+fn asked(log: &Asked) -> Vec<String> {
+    log.lock().unwrap().iter().map(|(p, _)| p.clone()).collect()
+}
+
+#[test]
+fn every_kind_of_request_an_account_makes_is_written_down_for_its_server() {
+    let v = core_vectors();
+    let password = v["account"]["password"].as_str().unwrap();
+    let held = json!({ "KeykeeperNewDeviceCheck": {
+        "id": "check-1", "number": "42", "status": "waiting", "token": "0123456789abcdefghijkl",
+    }});
+    let second = json!({
+        "TwoFactorProviders": ["1"], "TwoFactorProviders2": { "1": { "Email": "a***@example.test" } },
+    });
+
+    let paths = paths();
+    assert!(paths.len() > 50, "read from server.rs: {paths:?}");
+    let mut covered = BTreeSet::new();
+    let network = Recorder::start(Mode::Record);
+    let mut check = |url: &str, log: &Asked| {
+        let asked = asked(log);
+        // One connection written down for each request the stand-in had,
+        // all for an account's server, and nothing else at all.
+        assert!(!asked.is_empty());
+        let expected = vec![here(url, Purpose::AccountServer); asked.len()];
+        assert_eq!(network.take(), expected, "{asked:?}");
+        covered.extend(asked.iter().filter_map(|asked| path_of(asked, &paths)));
+    };
+
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], answers);
+    use_the_app(&url, password);
+    check(&url, &log);
+
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], answers);
+    let server = Server::new(&url, Device::this_one("d")).unwrap();
+    let mut session = signed_in(&server, password);
+    call_everything(&server, &mut session, password);
+    check(&url, &log);
+
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], signing_in(held));
+    wait_for_approval(&url, password);
+    check(&url, &log);
+
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], signing_in(second));
+    ask_for_a_code(&url, password);
+    check(&url, &log);
+
+    // A new kind of request fails here until it's added above.
+    let missed: Vec<String> = paths
+        .difference(&covered)
+        .map(|path| path.join("/"))
+        .collect();
+    assert_eq!(
+        missed,
+        [] as [String; 0],
+        "in server.rs, but not asked here"
+    );
+}
+
+#[test]
+fn the_updaters_and_asset_links_requests_have_their_own_purposes() {
+    let dir =
+        std::env::temp_dir().join(format!("pb-core-network-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], |_, _| Some((200, json!([]))));
+    let context = updater(&url, &dir);
+
+    let network = Recorder::start(Mode::Record);
+    assert_eq!(updates::check(&context, false)["available"], json!(false));
+    let file = format!("{}v0.1.1/file.zip", context.source.downloads);
+    assert!(fetch::get_bytes(&file, &context.source.download_hosts, 100, 5).is_ok());
+    assert_eq!(asked(&log).len(), 2);
+    assert_eq!(network.contacts(), vec![here(&url, Purpose::Updates); 2]);
+    drop(network);
+
+    // Asset links are only ever a website's, over HTTPS, so there's no
+    // stand-in for one: refused, so no real one is asked. (tests/network.rs
+    // lets that client's requests through.)
+    let network = Recorder::start(Mode::Refuse);
+    assert!(asset_links::check("site.example.test", "com.example", &[0; 32], None).is_err());
+    assert_eq!(
+        network.contacts(),
+        [Contact {
+            purpose: Purpose::AssetLinks,
+            step: Step::Lookup,
+            host: "site.example.test".into(),
+            port: 443,
+            proxy: None,
+        }]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_accounts_requests_are_refused_and_still_written_down() {
+    let v = core_vectors();
+    let password = v["account"]["password"].as_str().unwrap();
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], answers);
+    let sample = Sample::new(&url, &[], |_| {});
+    let mut app = sample.unlocked();
+
+    let network = Recorder::start(Mode::Refuse);
+    let expected = [here(&url, Purpose::AccountServer)];
+    assert!(app.sync().unwrap_err().offline());
+    assert_eq!(network.take(), expected);
+    let draft = ItemDraft {
+        name: "Refused".into(),
+        ..ItemDraft::default()
+    };
+    assert!(app.save(None, &draft, &[]).unwrap_err().offline());
+    assert_eq!(network.take(), expected);
+    let server = Server::new(&url, Device::this_one("d")).unwrap();
+    assert!(server.sign_in(EMAIL, password).is_err());
+    assert_eq!(network.take(), expected);
+
+    // What needs no network works, and writes nothing down.
+    app.lock();
+    app.unlock(password).unwrap();
+    assert!(app.value(MAIL, "password").is_ok());
+    assert_eq!(network.contacts(), []);
+    assert_eq!(asked(&log), [] as [String; 0]);
+}
