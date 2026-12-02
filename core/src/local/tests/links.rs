@@ -66,6 +66,37 @@ mod unix {
     use super::super::super::disk::layer::{self, Op, Plan};
     use super::*;
 
+    /// Makes a pipe (a FIFO) at `path`, as another program could, or gives
+    /// false where the system refuses to. Android refuses the shell user
+    /// the phone tests run as a pipe in /data/local/tmp, so there's none
+    /// there for a save to meet; anywhere else it has to work.
+    fn make_pipe(path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is NUL-terminated and outlives the call, which
+        // only reads it.
+        if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } == 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error();
+        assert!(
+            cfg!(target_os = "android") && error.kind() == std::io::ErrorKind::PermissionDenied,
+            "mkfifo {}: {error}",
+            path.display()
+        );
+        false
+    }
+
+    /// Whether this system lets the tests make a pipe in their folders.
+    fn pipes_can_be_made() -> bool {
+        let sandbox = Sandbox::new();
+        let can = make_pipe(&sandbox.outside().join("pipe"));
+        if !can {
+            println!("this system refuses to make a pipe here, so none can be met");
+        }
+        can
+    }
+
     /// A file and a folder outside the app's, unreadable, with what's in
     /// them as it was made.
     fn targets(sandbox: &Sandbox) -> (PathBuf, PathBuf, Snapshot) {
@@ -193,17 +224,16 @@ mod unix {
 
     #[test]
     fn a_pipe_at_any_of_a_vaults_names_is_refused_without_waiting_for_it() {
+        if !pipes_can_be_made() {
+            return;
+        }
         let template = template(4);
         for name in FILES {
             let mut case = ready_from(&template);
             let id = case.id.clone().unwrap();
             let dir = case.sandbox.vault_dir(&id);
             let _ = fs::remove_file(dir.join(name));
-            let made = std::process::Command::new("mkfifo")
-                .arg(dir.join(name))
-                .status()
-                .unwrap();
-            assert!(made.success());
+            assert!(make_pipe(&dir.join(name)));
             let saved = case.kept.as_mut().unwrap().save(&body_n(5));
             assert!(
                 matches!(saved, Err(KeepError::NotOurs)),
@@ -250,6 +280,11 @@ mod unix {
             (create, false, "a symbolic link before the new file is made"),
             (read_back, false, "a symbolic link before it's read back"),
         ] {
+            // Where the system refuses hard links, no one can put one there.
+            if hard && !hard_links_work() {
+                println!("{what}: this system refuses hard links");
+                continue;
+            }
             let mut case = ready_from(&template);
             let theirs = case.sandbox.outside().join("theirs");
             fs::write(&theirs, "theirs").unwrap();
@@ -290,6 +325,9 @@ mod unix {
     /// (`O_NONBLOCK`), and it's refused as not a plain file.
     #[test]
     fn a_pipe_put_in_place_during_a_save_is_refused_without_waiting() {
+        if !pipes_can_be_made() {
+            return;
+        }
         let template = template(4);
         let run = {
             let mut case = ready_from(&template);
@@ -310,11 +348,7 @@ mod unix {
                 read,
                 Box::new(|path: &Path| {
                     fs::rename(path, path.with_file_name("vault-aside")).unwrap();
-                    let made = std::process::Command::new("mkfifo")
-                        .arg(path)
-                        .status()
-                        .unwrap();
-                    assert!(made.success());
+                    assert!(make_pipe(path));
                 }),
             )),
             ..Plan::default()
@@ -328,6 +362,11 @@ mod unix {
     /// outside is as it was.
     #[test]
     fn a_hard_link_where_a_partial_file_would_be_is_deleted_as_a_name_and_its_file_is_left() {
+        // Where the system refuses hard links, no one can put one there.
+        if !hard_links_work() {
+            println!("this system refuses hard links");
+            return;
+        }
         let template = template(4);
         for name in ["vault.partial", "previous.partial"] {
             let mut case = ready_from(&template);

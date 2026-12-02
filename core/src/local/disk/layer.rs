@@ -114,8 +114,10 @@ pub(crate) struct Run {
     pub(crate) seen: Vec<(Op, PathBuf)>,
     /// When each began.
     pub(crate) times: Vec<Instant>,
-    /// The ones the plan made fail.
-    pub(crate) failed: Vec<usize>,
+    /// The ones that did what they do: not the ones stopped before they
+    /// did, or that failed, whether the plan or the system made them fail
+    /// (a hard link on Android, say).
+    pub(crate) finished: Vec<usize>,
     /// What each that finished did, when recorded.
     pub(crate) done: Vec<Done>,
     /// Whether it stopped.
@@ -211,13 +213,11 @@ pub(super) fn before(op: Op, path: &Path) -> io::Result<bool> {
         }
         if let Some((when, fault)) = state.plan.fail {
             if when == at {
-                state.run.failed.push(at);
                 return Err(fault.error());
             }
         }
         if let Some((kind, fault, until)) = state.plan.fail_until {
             if kind == op && Instant::now() < until {
-                state.run.failed.push(at);
                 return Err(fault.error());
             }
         }
@@ -232,6 +232,7 @@ pub(super) fn after(done: impl FnOnce() -> Done) -> io::Result<()> {
         let Some(state) = state else {
             return Ok(());
         };
+        state.run.finished.push(state.current);
         if state.plan.record {
             state.run.done.push(done());
         }

@@ -1,6 +1,6 @@
 //! Keeping a local vault on the disk (folders.rs, saving.rs, disk.rs), on
 //! real files in folders of the tests' own, never the app's: a first save,
-//! a later one (with hard links, and with copies where links are refused),
+//! a later one (with hard links where the system has them, and copying),
 //! a new master password, and choosing a previous copy, each stopped before
 //! and after every file operation and halfway through every write, each
 //! with every operation failing instead, and then started again from what's
@@ -234,8 +234,9 @@ pub(super) fn every_stop(
     let mut stops = 0;
     for (at, (op, path)) in run.seen.iter().enumerate() {
         let mut whens = vec![When::Before];
-        // An operation that failed did nothing to stop after.
-        if !run.failed.contains(&at) {
+        // Only one that did what it does has an after: not a hard link the
+        // system refused, say, where the act then copies instead.
+        if run.finished.contains(&at) {
             whens.push(When::After);
         }
         if matches!(op, Op::Write | Op::Copy) {
@@ -319,6 +320,40 @@ pub(super) fn saves_again(local: &Local, sandbox: &Sandbox, kept: &mut Kept, wha
     assert!(!dir.join("previous.partial").exists(), "{what}");
 }
 
+/// Whether this system lets the tests' folders have hard links. Android
+/// refuses them to the shell user the phone tests run as (and, as far as
+/// we know its rules, to apps), so there every save keeps the old file by
+/// copying it, and the runs that would use hard links copy too. Anywhere
+/// else they have to work.
+pub(super) fn hard_links_work() -> bool {
+    static WORK: OnceLock<bool> = OnceLock::new();
+    *WORK.get_or_init(|| {
+        let sandbox = Sandbox::new();
+        let file = sandbox.outside().join("file");
+        fs::write(&file, "x").unwrap();
+        let linked = fs::hard_link(&file, sandbox.outside().join("link"));
+        assert!(
+            linked.is_ok() || cfg!(target_os = "android"),
+            "hard links refused: {linked:?}"
+        );
+        linked.is_ok()
+    })
+}
+
+/// That an act with no links refused by its plan kept the old file the way
+/// this system lets it: a hard link where they work, a copy where the
+/// system refuses them. Gives which, for the test's count.
+pub(super) fn kept_the_systems_way(run: &Run, what: &str) -> &'static str {
+    let finished = |kind| run.finished.iter().any(|&at| run.seen[at].0 == kind);
+    if hard_links_work() {
+        assert!(finished(Op::Link) && !finished(Op::Copy), "{what}");
+        "with hard links"
+    } else {
+        assert!(!finished(Op::Link) && finished(Op::Copy), "{what}");
+        "copying, since this system refuses hard links"
+    }
+}
+
 fn links_refused() -> Plan {
     Plan {
         fail_until: Some((Op::Link, Fault::Unsupported, far_off())),
@@ -338,13 +373,19 @@ fn save(case: &mut Ready, n: usize) -> Answer<()> {
 fn a_later_save_stopped_anywhere_leaves_one_whole_vault_and_the_next_save_works() {
     let template = template(4);
     let (old, new) = (text_n(4), text_n(5));
+    let run = operations(
+        Plan::default(),
+        || ready_from(&template),
+        |case| save(case, 5),
+    );
+    let way = kept_the_systems_way(&run, "a later save");
     let stops = every_stop(
         Plan::default,
         || ready_from(&template),
         |case| save(case, 5),
         |case, what| after_a_save(case, what, &old, &new),
     );
-    println!("a later save, with hard links: {stops} stops");
+    println!("a later save, {way}: {stops} stops");
     assert!(stops >= 28);
 }
 
@@ -483,19 +524,22 @@ pub(super) fn after_a_new_password(case: &Ready, what: &str, new: &Unlocked, new
 fn a_new_master_password_stopped_anywhere_leaves_the_old_one_or_the_new_one_whole() {
     let template = template(4);
     let (new, new_text) = new_keys(&template);
+    let change = |case: &mut Ready| {
+        case.kept
+            .as_mut()
+            .unwrap()
+            .change_to(&new, &body_of(&new_text))
+            .map(|_| ())
+    };
+    let run = operations(Plan::default(), || ready_from(&template), change);
+    let way = kept_the_systems_way(&run, "a new master password");
     let stops = every_stop(
         Plan::default,
         || ready_from(&template),
-        |case| {
-            case.kept
-                .as_mut()
-                .unwrap()
-                .change_to(&new, &body_of(&new_text))
-                .map(|_| ())
-        },
+        change,
         |case, what| after_a_new_password(case, what, &new, &new_text),
     );
-    println!("a new master password: {stops} stops");
+    println!("a new master password, {way}: {stops} stops");
 }
 
 #[test]
@@ -640,6 +684,8 @@ fn choosing_a_previous_copy_stopped_anywhere_keeps_the_damaged_file_and_never_lo
         assert_eq!(kept_as.as_deref(), Some("damaged-1"));
         Ok(())
     };
+    let run = operations(Plan::default(), || ready_damaged(&template), choose);
+    let way = kept_the_systems_way(&run, "choosing a previous copy");
     let mut stops = every_stop(
         Plan::default,
         || ready_damaged(&template),
@@ -652,7 +698,7 @@ fn choosing_a_previous_copy_stopped_anywhere_keeps_the_damaged_file_and_never_lo
         choose,
         |case, what| after_choosing(case, what, &damaged_file),
     );
-    println!("choosing a previous copy, with links and copies: {stops} stops");
+    println!("choosing a previous copy, {way} and copying: {stops} stops");
 }
 
 #[test]
@@ -727,15 +773,18 @@ fn a_save_whose_operations_fail_one_at_a_time_never_loses_the_vault_and_saves_on
     let template = template(4);
     let (old, new) = (text_n(4), text_n(5));
     let mut cases = 0;
-    for links in [false, true] {
+    for refused in [false, true] {
         let plan = || {
-            if links {
+            if refused {
                 links_refused()
             } else {
                 Plan::default()
             }
         };
         let run = operations(plan(), || ready_from(&template), |case| save(case, 5));
+        if !refused {
+            kept_the_systems_way(&run, "a save");
+        }
         for (at, (op, path)) in run.seen.iter().enumerate() {
             for (fault, done) in [
                 (Fault::Full, false),
@@ -745,7 +794,8 @@ fn a_save_whose_operations_fail_one_at_a_time_never_loses_the_vault_and_saves_on
                 (Fault::Unsupported, false),
                 (Fault::Broken, true),
             ] {
-                if done && run.failed.contains(&at) {
+                // Only one that did what it does can then say it failed.
+                if done && !run.finished.contains(&at) {
                     continue;
                 }
                 let how = if done {
