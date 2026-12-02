@@ -217,6 +217,13 @@ fn it_locks_by_itself_by_its_own_choices_kept_in_its_folder() {
     assert!(!vault.is_unlocked() && vault.vault().is_none());
     // Locked: nothing more to do.
     assert_eq!(vault.tick_at(&quiet, start + later, wall + later), None);
+    // Opening it again starts its wait again: last used at the start, and
+    // five minutes from then is less than five since it was opened.
+    vault.used_at(start, wall);
+    vault.unlock(&typed("decomposed")).unwrap();
+    let five = Duration::from_secs(5 * 60);
+    assert_eq!(vault.tick_at(&quiet, start + five, wall + five), None);
+    vault.lock();
     // A choice it doesn't take is refused, and nothing is kept.
     assert!(vault
         .set_preferences(Preferences {

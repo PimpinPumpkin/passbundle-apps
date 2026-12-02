@@ -604,6 +604,24 @@ const AS_TEXT: &str =
     "A vault on this device takes its master password through its own calls, as bytes.";
 const NOT_YET: &str = "PassBundle can't do that with a vault on this device yet.";
 
+/// The vectors' vault (tests/vectors/local-vault-v1.json), put in the
+/// app's folder before it opens, with its id here and its master password.
+fn vectors_vault(app: &std::path::Path) -> (String, Vec<u8>) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let v: Value = serde_json::from_str(include_str!("vectors/local-vault-v1.json")).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let folder = app.join("local").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = STANDARD
+        .decode(v["vault"]["file"].as_str().unwrap())
+        .unwrap();
+    std::fs::write(folder.join("vault"), file).unwrap();
+    let password = STANDARD
+        .decode(v["vault"]["passwordBytes"].as_str().unwrap())
+        .unwrap();
+    (id.to_owned(), password)
+}
+
 #[test]
 fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     let network = Recorder::start(Mode::Refuse);
@@ -611,8 +629,39 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     let app = c(dir.to_str().unwrap());
     let mut walked = Walked::default();
     let (id, item, asks, folder_id);
+    let (vectors_id, vectors_password) = vectors_vault(&dir);
     unsafe {
         walked.put("pb_open", answer(pb_open(app.as_ptr(), true)));
+        // A vault already on this device is found as the app opens, locked.
+        // Its SSH key shows, with no Edit, and no Edit in web vault.
+        let found = c(&vectors_id);
+        assert_eq!(answer(pb_state(found.as_ptr()))["state"], "locked");
+        let opened = answer(pb_local_open(
+            found.as_ptr(),
+            vectors_password.as_ptr(),
+            vectors_password.len(),
+        ));
+        assert_eq!(opened["ok"], true, "{opened}");
+        let none = c("");
+        let listed = answer(pb_list(found.as_ptr(), none.as_ptr()));
+        let ssh = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "sshKey")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ssh = c(&ssh);
+        let shown = answer(pb_item(found.as_ptr(), ssh.as_ptr()));
+        assert_eq!(shown["kind"], "sshKey");
+        assert_eq!(
+            (shown["editable"].clone(), shown["editInWebVault"].clone()),
+            (json!(false), json!(false)),
+            "{shown}"
+        );
+        assert_eq!(answer(pb_lock(found.as_ptr()))["state"], "locked");
         // Made, locked, and opened, the password typed one way, then the other.
         let name = c("Walk");
         let (password, len) = bytes(COMPOSED);
@@ -664,7 +713,17 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         folder: folder_id,
         dir: dir.clone(),
     };
+    // A website's icon a test gives the core in place of a server's: a
+    // local vault still shows none.
+    unsafe {
+        let icons = c(r#"{"walk.example.test": "aWNvbg=="}"#);
+        answer(pb_test_icons(icons.as_ptr()));
+    }
     every_call_on(&on, &mut walked);
+    unsafe {
+        let icons = c("{}");
+        answer(pb_test_icons(icons.as_ptr()));
+    }
     unsafe {
         let vault = c(&id);
         let asks_c = c(&asks);
@@ -722,6 +781,14 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         );
         // Locking by itself: the computer going to sleep locks it.
         walked.put("pb_tick", answer(pb_tick()));
+        // Still unlocked, unless this computer's screen is locked: the
+        // tick says so either way, local vaults counted.
+        let state = answer(pb_state(vault.as_ptr()));
+        assert_eq!(
+            walked.get("pb_tick")["unlocked"],
+            state["state"] == "unlocked",
+            "{state}"
+        );
         walked.put("pb_left", answer(pb_left()));
         walked.put("pb_sleeping", answer(pb_sleeping()));
         // Locked by the tick (if this computer was left alone long enough)

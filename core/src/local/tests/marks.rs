@@ -379,7 +379,7 @@ fn the_trash_archive_and_favorites_made_again_on_another_handles_save_keep_both_
 #[test]
 fn a_bulk_action_made_again_on_another_handles_save_leaves_the_item_it_changed_with_why_and_saves_the_rest(
 ) {
-    let (_sandbox, local, mut a, mut b, [x, y, z]) = two_handles();
+    let (sandbox, local, mut a, mut b, [x, y, z]) = two_handles();
     let all = ids(&[&x, &y, &z]);
     // B edits Y; A, which hasn't seen it, archives all three.
     b.save(Some(&y), &with_password(&b, &y, "pw-y2")).unwrap();
@@ -405,7 +405,9 @@ fn a_bulk_action_made_again_on_another_handles_save_leaves_the_item_it_changed_w
     b.save(None, &login("Seen", "pw")).unwrap();
     let outcome = b.bulk(&all, &Bulk::Favorite(true), None).unwrap();
     assert_eq!(outcome.done.len(), 3);
+    let count = saves(&sandbox, &b);
     let outcome = a.bulk(&all, &Bulk::Trash, None).unwrap();
+    assert_eq!(saves(&sandbox, &a), count, "nothing saved");
     assert!(outcome.done.is_empty());
     assert_eq!(outcome.skipped.len(), 3);
     assert!(outcome.skipped.iter().all(|(_, why)| *why == Skip::Changed));

@@ -34,6 +34,12 @@ impl LocalVault {
         self.autolock.used(Instant::now(), SystemTime::now());
     }
 
+    /// It was last used then (tests).
+    #[cfg(test)]
+    pub(crate) fn used_at(&mut self, now: Instant, wall: SystemTime) {
+        self.autolock.used(now, wall);
+    }
+
     /// Locks if it's time to, from what the OS says, as `App::tick` does;
     /// returns why it locked.
     pub fn tick(&mut self, readings: &Readings) -> Option<Reason> {

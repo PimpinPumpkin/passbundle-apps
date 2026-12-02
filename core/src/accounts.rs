@@ -1751,6 +1751,21 @@ mod tests {
             accounts.tick_at(&Readings::default(), now + later, wall + later),
             vec![id.clone()]
         );
+        // Used, by its id, after it was opened: its own wait starts again,
+        // so fifteen minutes from `now` is less than fifteen since then.
+        accounts.local(&id).unwrap().unlock(password).unwrap();
+        accounts.local(&id).unwrap().used_at(now, wall);
+        accounts.used(&id);
+        let fifteen = Duration::from_secs(15 * 60);
+        assert!(accounts
+            .tick_at(&Readings::default(), now + fifteen, wall + fifteen)
+            .is_empty());
+        // The app's own tick, with the screen locked.
+        let locked = accounts.tick(&Readings {
+            screen_locked: Some(true),
+            ..Readings::default()
+        });
+        assert_eq!(locked, vec![(id.clone(), Reason::ScreenLocked)]);
         accounts.local(&id).unwrap().unlock(password).unwrap();
         assert!(accounts.sleeping());
         assert!(!accounts.local(&id).unwrap().is_unlocked());
