@@ -409,6 +409,54 @@ mod tests {
         assert!(opens(&theirs, pin, &whom(w)).unwrap() == user_key);
     }
 
+    /// A local vault's PIN is the same construction, unchanged
+    /// (docs/vectors/local-vault-v1.json, "pin"): "local" in place of the
+    /// server, and the vault's id in place of the account's there.
+    #[test]
+    fn a_local_vaults_pin_is_its_vectors_byte_for_byte() {
+        let v: Value =
+            serde_json::from_str(include_str!("../tests/vectors/local-vault-v1.json")).unwrap();
+        let p = &v["pin"];
+        let pin = p["pin"].as_str().unwrap();
+        assert_eq!(
+            (&p["server"], &p["label"]),
+            (&"local".into(), &LABEL.into())
+        );
+        assert_eq!(cost(p), Cost::FLOOR);
+        let key = pin_key(pin, &bytes(&p["salt"]), cost(p)).unwrap();
+        assert_eq!(&key[..], &bytes(&p["pinKey"])[..]);
+        assert_eq!(info(LABEL, &whom(p)).unwrap(), bytes(&p["info"]));
+        let wrapping = wrapping_key(&key, LABEL, &whom(p)).unwrap();
+        assert_eq!(&wrapping.to_bytes()[..], &bytes(&p["wrappingKey"])[..]);
+
+        let user_key = SymmetricKey::from_bytes(&bytes(&v["saves"]["userKey"])).unwrap();
+        let record = Record::make_with(
+            pin,
+            &user_key,
+            &whom(p),
+            bytes(&p["salt"]).try_into().unwrap(),
+            bytes(&p["iv"]).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record.wrapped, p["wrapped"].as_str().unwrap());
+        assert_eq!(record.to_json().as_str(), p["record"].as_str().unwrap());
+        assert!(opens(&record, pin, &whom(p)).unwrap() == user_key);
+        let vault_key = v["saves"]["key"].as_str().unwrap();
+        assert_eq!(made_for(vault_key), p["madeFor"].as_str().unwrap());
+
+        // An account's, with that id on a server, is another key.
+        let account = For {
+            server: p["asAnAccounts"]["server"].as_str().unwrap(),
+            ..whom(p)
+        };
+        let wrapping = wrapping_key(&key, LABEL, &account).unwrap();
+        assert_eq!(
+            &wrapping.to_bytes()[..],
+            &bytes(&p["asAnAccounts"]["wrappingKey"])[..]
+        );
+        assert!(opens(&record, pin, &account).is_none());
+    }
+
     #[test]
     fn a_pin_is_used_as_typed() {
         let v = vectors();

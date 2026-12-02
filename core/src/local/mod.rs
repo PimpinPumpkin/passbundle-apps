@@ -1,0 +1,120 @@
+//! A local vault's file: a vault with no account and no server (DESIGN.md in
+//! the meta repo, "On this device only (local vaults)": "The keys", "The
+//! file", "Opening one, in order", and "The master password"; vectors in
+//! tests/vectors/local-vault-v1.json, a copy of the meta repo's).
+//!
+//! This reads and writes the file, and nothing else: where it's kept, how a
+//! save can't lose it, and the screens come later, and nothing a person can
+//! reach uses it yet.
+//!
+//! - `password.rs`: the master password, in Unicode Normalization Form C.
+//! - `keys.rs`: the keys, and the KDF's settings. `memory.rs`: its memory.
+//! - `header.rs` and `body.rs`: the file's two parts, with `json.rs` for
+//!   what JSON parsers don't check.
+//! - `read.rs`: opening a file, in the design's order.
+//! - `write.rs`: making a vault, saving one, and writing a backup.
+//! - `change.rs`: a new master password.
+
+mod body;
+mod change;
+mod header;
+mod json;
+mod keys;
+mod memory;
+mod password;
+mod read;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+pub use body::{AttachmentId, Body};
+pub use header::Header;
+pub use keys::Settings;
+pub use password::{CantSet, MasterPassword, NewMasterPassword};
+pub use read::{Attachment, Checked, Opened};
+pub use write::{write_backup, File, Saved, Unlocked};
+
+/// What a vault's file starts with, and the version this reads and writes.
+const SIGNATURE: [u8; 8] = *b"KKVAULT\0";
+const VERSION: u32 = 1;
+
+/// The signature, the version, and the header's length.
+const START: usize = 8 + 4 + 4;
+/// The checksum, then the header's MAC, between the header and the body.
+const CHECKSUM: usize = 32;
+const MAC: usize = 32;
+
+/// The largest whole number every reader has exactly, 2^53 - 1: the most any
+/// number in the file may be, and the most times a vault can be saved.
+const MOST_NUMBER: u64 = 9_007_199_254_740_991;
+
+/// The limits, checked on saving and opening alike, so a file that won't
+/// open is never saved.
+const MOST_HEADER: u32 = 4096;
+const MOST_BODY: u64 = 64 * 1024 * 1024;
+const MOST_FILES: u64 = 2 * 1024 * 1024 * 1024;
+const MOST_ITEMS: usize = 50_000;
+const MOST_ITEM: usize = 512 * 1024;
+
+/// The least an encrypted file is: the byte 2, the IV, the MAC, and a block.
+const LEAST_ENCRYPTED: u64 = 1 + 16 + 32 + 16;
+
+/// Whether a file in upstream's format can be this long: at least a block
+/// after its head, and whole blocks.
+fn is_encrypted_length(length: u64) -> bool {
+    length >= LEAST_ENCRYPTED && length % 16 == 1
+}
+
+/// Why a vault's file wasn't opened, or written. Each refusal is its own, so
+/// each can have its own words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileError {
+    /// It doesn't start as a vault does.
+    NotAVault,
+    /// A later version, or a header with something version 1 doesn't have.
+    NewerApp,
+    /// It's shorter than it says it is.
+    NotWhole,
+    /// Its checksum, its body's hash, or the form of a part is wrong. Said
+    /// before the master password is asked for wherever it can be.
+    Damaged,
+    /// A part is larger than version 1 takes. Said before that part is read.
+    TooLarge,
+    /// KDF settings version 1 doesn't use, whatever the password. Said
+    /// before anything is derived, or any memory is taken for it.
+    RefusedSettings,
+    /// The master password doesn't open the user key. Changed settings, a
+    /// changed salt, and a changed key look the same here.
+    WrongPassword {
+        /// What was typed has a character this app's Unicode doesn't know,
+        /// so a newer app may open the vault with it.
+        unknown_character: bool,
+    },
+    /// The user key opened, or was given, and the header's MAC isn't that
+    /// key's: something other than PassBundle changed the file.
+    Changed,
+    /// The vault was saved as many times as the count goes, so it's never
+    /// saved again. Its file stays as it is.
+    NoMoreSaves,
+    /// Changing the master password stopped at a value that doesn't open
+    /// with the vault's key. The vault stays as it was.
+    ValueDoesntOpen,
+    /// This device doesn't have the memory free.
+    NoMemory,
+    /// The file couldn't be read or written, and how it failed.
+    Io(std::io::ErrorKind),
+}
+
+impl From<std::io::Error> for FileError {
+    /// A file that ends while it's read is shorter than it was a moment
+    /// ago, since its length was checked first.
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => FileError::NotWhole,
+            kind => FileError::Io(kind),
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, FileError>;

@@ -2,7 +2,7 @@
 //! password and the server's prelogin answer (docs/core.md, "Keys from the
 //! master password"). KDF settings are checked against bounds first.
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hkdf::Hkdf;
 use serde::Deserialize;
@@ -129,6 +129,29 @@ impl MasterKey {
                     .map_err(|_| Error::WeakKdf("Argon2id settings it can't use"))?;
             }
         }
+        Ok(MasterKey(out))
+    }
+
+    /// `derive_salted`'s Argon2id, the same key for the same password, salt,
+    /// and settings, in memory the caller has. A local vault's is reserved
+    /// first, so a device without enough says so instead of stopping
+    /// (local/memory.rs). `derive_salted`, which accounts use, takes its
+    /// own, and is as it was.
+    pub(crate) fn derive_salted_in(
+        password: &str,
+        salt: &[u8],
+        params: Params,
+        memory: &mut [Block],
+    ) -> Result<MasterKey> {
+        let mut out = Zeroizing::new([0u8; 32]);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into_with_memory(
+                password.as_bytes(),
+                &Sha256::digest(salt),
+                &mut *out,
+                memory,
+            )
+            .map_err(|_| Error::WeakKdf("Argon2id settings it can't use"))?;
         Ok(MasterKey(out))
     }
 
