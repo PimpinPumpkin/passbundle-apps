@@ -349,6 +349,20 @@ class _PassBundleAppState extends State<PassBundleApp> {
     // A phone's expiration reminder tapped while PassBundle runs: the vault
     // shows Expiring soon, now or once it's unlocked (closed_reminders.dart).
     if (call.method == 'expiring') expiringAsked.value++;
+    // The Mac's Edit menu, Cut and Copy: what Command-X and Command-C do
+    // where the keyboard is, so a secret field the person showed copies
+    // through the core (secret_copy.dart), and a hidden one copies nothing.
+    if (call.method == 'cut' || call.method == 'copy') {
+      final focused = primaryFocus?.context;
+      if (focused != null) {
+        Actions.maybeInvoke(
+          focused,
+          call.method == 'cut'
+              ? const CopySelectionTextIntent.cut(SelectionChangedCause.keyboard)
+              : CopySelectionTextIntent.copy,
+        );
+      }
+    }
   }
 
   /// The person used the app: the core hears it at most once a second.
