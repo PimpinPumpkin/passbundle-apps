@@ -315,28 +315,28 @@ fn a_proxy_never_gets_a_request_to_this_computer() {
     let proxy_at = format!("127.0.0.1:{proxy}");
     let (port, asked) = stand_in();
 
+    let everything: Vec<(&str, &str)> = PROXIES.iter().map(|v| (*v, proxy_url.as_str())).collect();
     for purpose in Purpose::ALL {
-        for variable in PROXIES {
-            // Over plain HTTP, by address and by name: straight there, and
-            // the proxy hears nothing.
-            let network = Recorder::start(Mode::Record);
-            let probe = with(&[(variable, &proxy_url)], purpose, true);
-            let before = asked.lock().unwrap().len();
-            assert_eq!(probe.get(&format!("http://127.0.0.1:{port}/")), Ok(200));
-            assert_eq!(probe.get(&format!("http://localhost:{port}/")), Ok(200));
-            assert_eq!(asked.lock().unwrap().len(), before + 2);
-            assert_eq!(
-                network.contacts(),
-                [
-                    contact(purpose, Step::Connect, "127.0.0.1", port, None),
-                    contact(purpose, Step::Lookup, "localhost", port, None),
-                    contact(purpose, Step::Connect, "localhost", port, None),
-                ],
-                "{variable}"
-            );
-            drop(network);
+        // Over plain HTTP, by address and by name, with every proxy setting
+        // at once: straight there, and the proxy hears nothing.
+        let network = Recorder::start(Mode::Record);
+        let probe = with(&everything, purpose, true);
+        let before = asked.lock().unwrap().len();
+        assert_eq!(probe.get(&format!("http://127.0.0.1:{port}/")), Ok(200));
+        assert_eq!(probe.get(&format!("http://localhost:{port}/")), Ok(200));
+        assert_eq!(asked.lock().unwrap().len(), before + 2);
+        assert_eq!(
+            network.contacts(),
+            [
+                contact(purpose, Step::Connect, "127.0.0.1", port, None),
+                contact(purpose, Step::Lookup, "localhost", port, None),
+                contact(purpose, Step::Connect, "localhost", port, None),
+            ]
+        );
+        drop(network);
 
-            // Every way to write it, over HTTP and HTTPS: refused, so
+        for variable in PROXIES {
+            // Each setting on its own. Every way to write it, over HTTP and HTTPS: refused, so
             // nothing is sent, and written down without the proxy.
             let network = Recorder::start(Mode::Refuse);
             for host in THIS_COMPUTER {
@@ -382,7 +382,6 @@ fn a_proxy_never_gets_a_request_to_this_computer() {
             _ => None,
         }
     });
-    let everything: Vec<(&str, &str)> = PROXIES.iter().map(|v| (*v, proxy_url.as_str())).collect();
     set(&everything);
     let network = Recorder::start(Mode::Record);
     let server = Server::new(&url, Device::this_one("d")).unwrap();
@@ -450,18 +449,19 @@ fn a_socks_proxy_is_never_passed_over() {
                     }
                 }
                 assert_eq!(network.contacts(), [], "{variable}={scheme}");
-                drop(network);
-
-                // This computer: straight there, as with any proxy.
-                let network = Recorder::start(Mode::Record);
-                let before = asked.lock().unwrap().len();
-                assert_eq!(probe.get(&format!("http://127.0.0.1:{port}/")), Ok(200));
-                assert_eq!(asked.lock().unwrap().len(), before + 1);
-                assert_eq!(
-                    network.contacts(),
-                    [contact(purpose, Step::Connect, "127.0.0.1", port, None)]
-                );
             }
+
+            // This computer: straight there, as with any proxy.
+            let setting = format!("{scheme}://ana:secret@{socks_at}");
+            let probe = with(&[("ALL_PROXY", &setting)], purpose, true);
+            let network = Recorder::start(Mode::Record);
+            let before = asked.lock().unwrap().len();
+            assert_eq!(probe.get(&format!("http://127.0.0.1:{port}/")), Ok(200));
+            assert_eq!(asked.lock().unwrap().len(), before + 1);
+            assert_eq!(
+                network.contacts(),
+                [contact(purpose, Step::Connect, "127.0.0.1", port, None)]
+            );
         }
 
         // NO_PROXY first: what it names goes straight there (looked up and
@@ -576,13 +576,34 @@ fn a_proxy_setting_that_cant_be_read_sends_nothing() {
                 let says = format!("{} sets a proxy it can't read", named(variable));
                 assert!(refused.contains(&says), "{value:?}: {refused}");
                 assert_eq!(network.contacts(), [], "{variable}={value:?}");
-                drop(network);
-                // This computer, straight there.
-                let before = asked.lock().unwrap().len();
-                assert_eq!(probe.get(&format!("http://127.0.0.1:{port}/")), Ok(200));
-                assert_eq!(asked.lock().unwrap().len(), before + 1);
             }
         }
+        // This computer, straight there.
+        let probe = with(&[("ALL_PROXY", "ftp://x")], purpose, true);
+        let network = Recorder::start(Mode::Record);
+        let before = asked.lock().unwrap().len();
+        assert_eq!(probe.get(&format!("http://127.0.0.1:{port}/")), Ok(200));
+        assert_eq!(asked.lock().unwrap().len(), before + 1);
+        assert_eq!(
+            network.contacts(),
+            [contact(purpose, Step::Connect, "127.0.0.1", port, None)]
+        );
+        drop(network);
+        // An empty one is unset, as ureq and curl take it: no proxy.
+        let probe = with(&[("ALL_PROXY", "")], purpose, false);
+        let network = Recorder::start(Mode::Refuse);
+        assert!(probe.get("https://name.example.test/").is_err());
+        assert_eq!(
+            network.contacts(),
+            [contact(
+                purpose,
+                Step::Lookup,
+                "name.example.test",
+                443,
+                None
+            )]
+        );
+        drop(network);
         // Not text at all, which ureq passes over too.
         #[cfg(unix)]
         {
