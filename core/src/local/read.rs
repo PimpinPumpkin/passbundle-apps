@@ -206,6 +206,22 @@ impl<S: Read + Seek> Checked<S> {
         &self.header
     }
 
+    /// The header's MAC, as the file has it: what a save compares with the
+    /// last one this process opened or saved.
+    pub(super) fn mac(&self) -> [u8; MAC] {
+        self.mac
+    }
+
+    /// Whether the header's MAC is right under this user key, in constant
+    /// time: the header is, byte for byte, one made with it. A MAC that's
+    /// the same as one this process saved says nothing until then: a
+    /// header changed around it, with its checksum put right, keeps it.
+    pub(super) fn is_made_with(&self, user_key: &SymmetricKey) -> bool {
+        header_mac(user_key, &self.signed)
+            .verify_slice(&self.mac)
+            .is_ok()
+    }
+
     /// Opens it with its master password, as typed. It can be tried again
     /// after a wrong one.
     pub fn open(&mut self, password: &MasterPassword) -> Result<Opened> {
