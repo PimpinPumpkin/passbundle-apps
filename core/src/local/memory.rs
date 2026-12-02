@@ -1,7 +1,8 @@
 //! Argon2id's memory for a local vault: at least 64 MiB, which a phone may
 //! not have free. `Argon2::hash_password_into` takes its memory by a call
 //! that stops the app when there isn't enough; this reserves it by one that
-//! can fail, and says so instead.
+//! can fail, and says so instead. Every other Argon2id in the core (an
+//! account's, a PIN's, an export's) takes this memory too, through kdf.rs.
 
 use argon2::Block;
 use zeroize::Zeroize;
@@ -11,11 +12,11 @@ use super::{FileError, Result};
 /// Memory for Argon2id, every byte of it overwritten when it's dropped: it
 /// holds what the password's key was made from. (argon2's own `zeroize`
 /// feature overwrites only its first and last hashes, not this.)
-pub(super) struct Memory(Vec<Block>);
+pub(crate) struct Memory(Vec<Block>);
 
 impl Memory {
     /// Room for this many blocks (1 KiB each), or `NoMemory`.
-    pub(super) fn reserve(blocks: usize) -> Result<Memory> {
+    pub(crate) fn reserve(blocks: usize) -> Result<Memory> {
         #[cfg(test)]
         if super::tests::no_memory() {
             return Err(FileError::NoMemory);
@@ -29,7 +30,7 @@ impl Memory {
         Ok(Memory(memory))
     }
 
-    pub(super) fn blocks(&mut self) -> &mut [Block] {
+    pub(crate) fn blocks(&mut self) -> &mut [Block] {
         &mut self.0
     }
 
@@ -44,6 +45,14 @@ impl Drop for Memory {
     fn drop(&mut self) {
         self.wipe();
     }
+}
+
+/// Runs `run` with every reservation on this thread failing, as on a device
+/// without the memory: the tests' hook (`tests::no_memory`), for the core's
+/// other tests. Only where the core is built for tests.
+#[cfg(test)]
+pub(crate) fn without<T>(run: impl FnOnce() -> T) -> T {
+    super::tests::without_memory(run)
 }
 
 #[cfg(test)]

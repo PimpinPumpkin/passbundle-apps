@@ -143,6 +143,10 @@ pub enum Error {
     /// What PassBundle keeps on this device couldn't be written: `full`
     /// when the device is out of space.
     Disk { full: bool },
+    /// This device doesn't have the memory free for Argon2id (kdf.rs,
+    /// `reserve`). Said before the password or PIN is used, so it's never a
+    /// wrong one, and nothing is counted, removed, or sent.
+    NoMemory,
     /// The password (and any email code) checked out, but the person's role
     /// requires two-step login (an authenticator app, a security key or
     /// passkey, or Duo) and they haven't set it up: the server gave a setup
@@ -393,6 +397,7 @@ impl fmt::Display for Error {
             Error::Clipboard => write!(f, "PassBundle couldn't use the clipboard. Try copying again."),
             Error::Disk { full: true } => write!(f, "This device is out of space, so PassBundle couldn't save what it keeps here. Free some space, then try again."),
             Error::Disk { full: false } => write!(f, "PassBundle couldn't write to its folder on this device. Try again; if it keeps happening, quit PassBundle and open it again."),
+            Error::NoMemory => write!(f, "This device doesn't have enough free memory right now. Close other apps, then try again."),
             Error::SetUpTwoStepFirst { required_by, web_vault } => {
                 match required_by.as_slice() {
                     [] => write!(f, "Your role requires two-step login.")?,
@@ -641,6 +646,32 @@ mod tests {
         assert_eq!(
             Error::Server("username or password is incorrect".into()).to_string(),
             "Your server said: Username or password is incorrect."
+        );
+    }
+
+    /// Not enough memory for Argon2id: about this device, never the
+    /// password, a PIN, the server, or a session.
+    #[test]
+    fn too_little_memory_says_what_to_do_and_is_nothing_else() {
+        let e = Error::NoMemory;
+        assert_eq!(
+            e.to_string(),
+            "This device doesn't have enough free memory right now. Close other apps, then try again."
+        );
+        assert!(!e.signed_out() && !e.offline() && !e.about_the_server());
+        for other in [
+            Error::WrongPassword,
+            Error::WrongSignIn,
+            Error::WrongPin { left: 4 },
+            Error::PinTurnedOff,
+            Error::NoPin,
+        ] {
+            assert_ne!(e.to_string(), other.to_string());
+        }
+        let words = e.to_string().to_lowercase();
+        assert!(
+            !words.contains("password") && !words.contains("pin"),
+            "{words}"
         );
     }
 }
