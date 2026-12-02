@@ -110,6 +110,10 @@ why = "Tests: a stand-in for GitHub, on this computer."
 uses = ["tiny_http (tests)"]
 why = "Tests: a stand-in for the server, on this computer."
 
+["core/src/app/memory_tests.rs"]
+uses = ["tiny_http (tests)"]
+why = "Tests: a stand-in for the server, on this computer."
+
 ["core/src/app/sso_tests.rs"]
 uses = ["std::net::TcpStream (tests)", "tiny_http (tests)"]
 why = "Tests: a stand-in for the server, and the browser's answer to the listener, on this computer."
@@ -120,6 +124,10 @@ why = "Tests: a stand-in for the server, on this computer."
 
 ["core/src/push.rs"]
 uses = ["tiny_http (tests)"]
+why = "Tests: a stand-in for the server, on this computer."
+
+["core/tests/argon_memory.rs"]
+uses = ["tiny_http"]
 why = "Tests: a stand-in for the server, on this computer."
 
 ["core/tests/browser_import.rs"]

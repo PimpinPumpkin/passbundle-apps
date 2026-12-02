@@ -495,6 +495,8 @@ pub fn read(format: Format, file: &[u8], password: Option<&str>, vault: &Vault) 
                         return Err(Error::Refused(UNKNOWN_SETTINGS))
                     }
                     Err(crate::export::Unopened::Damaged) => return Err(Error::Refused(DAMAGED)),
+                    // Never a wrong password: it wasn't tried.
+                    Err(crate::export::Unopened::NoMemory) => return Err(Error::NoMemory),
                 };
                 protected = true;
                 serde_json::from_str::<Value>(&opened).map_err(|_| Error::Refused(DAMAGED))?

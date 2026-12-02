@@ -20,7 +20,7 @@ mod change;
 mod header;
 mod json;
 mod keys;
-mod memory;
+pub(crate) mod memory;
 mod password;
 mod read;
 mod write;

@@ -790,6 +790,9 @@ pub enum Unopened {
     Settings,
     /// It's missing a part, or a part doesn't open with the right key.
     Damaged,
+    /// This device doesn't have the memory free for its Argon2id, so the
+    /// password wasn't tried (kdf.rs, `reserve`).
+    NoMemory,
 }
 
 /// A JSON number that's a whole number, as JavaScript's `Number.isInteger`.
@@ -849,7 +852,10 @@ pub fn open_protected(
     if password.trim_matches(crate::csv::js_space).is_empty() {
         return Err(Unopened::WrongPassword);
     }
-    let key = file_key(password, salt, &kdf).map_err(|_| Unopened::Settings)?;
+    let key = file_key(password, salt, &kdf).map_err(|e| match e {
+        Error::NoMemory => Unopened::NoMemory,
+        _ => Unopened::Settings,
+    })?;
     EncString::parse(validation)
         .and_then(|v| v.decrypt(&key))
         .map_err(|_| Unopened::WrongPassword)?;
@@ -968,5 +974,35 @@ mod tests {
         .unwrap();
         assert_ne!(parsed["salt"], again["salt"]);
         assert_ne!(parsed["data"], again["data"]);
+    }
+
+    /// Without the memory for Argon2id, nothing is made, and a file's
+    /// password is never called wrong: it wasn't tried. Settings outside
+    /// the bounds are still said first.
+    #[test]
+    fn without_the_memory_nothing_is_made_or_called_wrong() {
+        let kdf = Kdf::Argon2id {
+            iterations: 2,
+            memory_mib: 16,
+            parallelism: 1,
+        };
+        let file = protect("{\"encrypted\": false}", "file password", &kdf).unwrap();
+        let parsed: Value = serde_json::from_str(&file).unwrap();
+        let mut over = parsed.clone();
+        over["kdfMemory"] = 1025.into();
+        crate::local::memory::without(|| {
+            assert_eq!(
+                protect("{\"encrypted\": false}", "file password", &kdf).err(),
+                Some(Error::NoMemory)
+            );
+            for password in ["file password", "not it"] {
+                assert_eq!(open_protected(&parsed, password), Err(Unopened::NoMemory));
+            }
+            assert_eq!(
+                open_protected(&over, "file password"),
+                Err(Unopened::Settings)
+            );
+        });
+        assert!(open_protected(&parsed, "file password").is_ok());
     }
 }
