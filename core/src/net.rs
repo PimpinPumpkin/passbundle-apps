@@ -136,19 +136,20 @@ impl Client {
     }
 }
 
-/// Whether a host is this computer: `localhost` or a name ending in
-/// `.localhost`, an address in 127.0.0.0/8, or `::1` (an IPv6 address with
-/// or without its brackets). A name may end in a dot, as DNS writes it. The
-/// one check both for plain HTTP, which the core allows only to this
-/// computer (server.rs, `allowed`), and for proxies, which are never used
-/// for it.
+/// Whether a host is this computer: `localhost` (in any case), an address
+/// in 127.0.0.0/8, or `::1` (an IPv6 address with or without its
+/// brackets). The one check both for plain HTTP, which the core allows only
+/// to this computer (server.rs, `allowed`), and for proxies, which are
+/// never used for it. Names ending in `.localhost`, and `localhost.` with
+/// DNS's dot, aren't: not every system answers them itself, and one that
+/// asks DNS could be told another computer's address, which a sign-in's
+/// login hash would then reach over plain HTTP.
 pub(crate) fn this_computer(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    if name == "localhost" || name.ends_with(".localhost") {
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     match host.parse::<IpAddr>() {
@@ -402,9 +403,6 @@ mod tests {
         for here in [
             "localhost",
             "LOCALHOST",
-            "localhost.",
-            "vault.localhost",
-            "a.b.localhost.",
             "127.0.0.1",
             "127.0.0.2",
             "127.255.255.255",
@@ -418,6 +416,9 @@ mod tests {
         }
         for elsewhere in [
             "vault.example.test",
+            "localhost.",
+            "vault.localhost",
+            "a.b.localhost.",
             "localhost.example.test",
             "localhost.localdomain",
             "notlocalhost",

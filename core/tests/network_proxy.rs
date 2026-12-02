@@ -295,14 +295,12 @@ fn a_proxy_let_through_is_written_down_with_its_own_lookup_and_connection() {
 }
 
 /// Every way to write this computer's address: never through a proxy.
-const THIS_COMPUTER: [&str; 9] = [
+const THIS_COMPUTER: [&str; 7] = [
     "127.0.0.1",
     "127.0.0.2",
     "127.255.255.254",
     "localhost",
     "LocalHost",
-    "localhost.",
-    "vault.localhost",
     "[::1]",
     "[::ffff:127.0.0.1]",
 ];
