@@ -1738,6 +1738,15 @@ mod tests {
             "the account menu's, with piece 7"
         );
         assert!(accounts.local(&id).unwrap().is_unlocked());
+        // Fifteen minutes, as a computer has it at first (a phone, five).
+        accounts
+            .local(&id)
+            .unwrap()
+            .set_preferences(Preferences {
+                lock_after_minutes: Some(15),
+                lock_on_sleep: true,
+            })
+            .unwrap();
         accounts.lock(&id);
         assert!(!accounts.local(&id).unwrap().is_unlocked());
         accounts.local(&id).unwrap().unlock(password).unwrap();

@@ -3999,12 +3999,9 @@ pub unsafe extern "C" fn pb_attach_file(
 }
 
 /// What `pb_attach_file` does. A local vault's attachments are piece 12's:
-/// refused before anything is read.
+/// refused at the first step, before anything is read (`upload_file`).
 fn attach_file(account: &str, id: &str, path: &str, name: &str) -> Value {
-    if is_local(account) {
-        return NotLocal::NotYet.refused();
-    }
-    upload_file(account, |on_app| {
+    upload_file(account, NotLocal::NotYet, |on_app| {
         let path = std::path::Path::new(path);
         match crate::app::attach(on_app, id, path, name, &UPLOAD) {
             Ok(attached) => json!({ "ok": true, "id": attached.id, "synced": attached.synced }),
@@ -4017,14 +4014,22 @@ fn attach_file(account: &str, id: &str, path: &str, name: &str) -> Value {
 /// core's own (as `with_app_waiting`): `go` runs the upload, taking the
 /// account's app only when it asks for it, and only once the screens have
 /// stopped reading from the core (`pb_upload_go`), or after a short wait.
-/// One file at a time.
-fn upload_file(account: &str, go: impl FnOnce(crate::app::Reach<'_>) -> Value + Send) -> Value {
+/// One file at a time. A local vault's id is refused (`why`) at the first
+/// step that asks for the app, which comes before the file is read; the
+/// check takes no lock of its own, so an account's upload starts as soon as
+/// it did.
+fn upload_file(
+    account: &str,
+    why: NotLocal,
+    go: impl FnOnce(crate::app::Reach<'_>) -> Value + Send,
+) -> Value {
     if UPLOADING.swap(true, Ordering::SeqCst) {
         return failed(Error::Refused(
             "another file is still uploading. Wait for it to finish, or cancel it",
         ));
     }
     UPLOAD.begin();
+    let mut refused = None;
     let done = std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -4038,13 +4043,17 @@ fn upload_file(account: &str, go: impl FnOnce(crate::app::Reach<'_>) -> Value + 
                         {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
-                        app_value(account, |app| {
+                        let answer = app_value_or(account, why, |app| {
                             call(app);
                             Value::Null
                         });
+                        if answer["local"] == true {
+                            refused = Some(answer);
+                        }
                         UPLOAD_WANTS_APP.store(0, Ordering::SeqCst);
                     };
-                    go(&mut on_app)
+                    let done = go(&mut on_app);
+                    refused.take().unwrap_or(done)
                 }))
                 .unwrap_or_else(|_| json!({ "ok": false, "error": STOPPED }))
             })
@@ -6215,10 +6224,6 @@ pub unsafe extern "C" fn pb_send_file(
     password: *const c_char,
 ) -> *mut c_char {
     let account = text(account);
-    // A local vault has no Send: refused before anything is read.
-    if is_local(&account) {
-        return out(NotLocal::Account.refused());
-    }
     let draft_json = Zeroizing::new(text(draft));
     let (path, name) = (text(path), text(name));
     let password = Zeroizing::new(text(password));
@@ -6233,7 +6238,8 @@ pub unsafe extern "C" fn pb_send_file(
     let mut draft = send_draft(&d);
     draft.kind = Some(crate::send::SendKind::File);
     let password = Some(password).filter(|p| !p.is_empty());
-    out(upload_file(&account, |on_app| {
+    // A local vault has no Send: refused before anything is read.
+    out(upload_file(&account, NotLocal::Account, |on_app| {
         let path = std::path::Path::new(&path);
         match crate::app::send_file(on_app, &draft, path, &name, password, &UPLOAD) {
             Ok(saved) => json!({ "ok": true, "id": saved.id, "synced": saved.synced }),

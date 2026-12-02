@@ -227,7 +227,7 @@ fn it_locks_by_itself_by_its_own_choices_kept_in_its_folder() {
     // A choice it doesn't take is refused, and nothing is kept.
     assert!(vault
         .set_preferences(Preferences {
-            lock_after_minutes: Some(0),
+            lock_after_minutes: Some(crate::autolock::MAX_MINUTES + 1),
             lock_on_sleep: true
         })
         .is_err());
