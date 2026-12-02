@@ -177,6 +177,10 @@ pub enum Error {
     /// Two-step login with a security key: the key asks for its PIN, or
     /// didn't take the one sent (security_key/client_pin.rs).
     KeyPin(KeyPin),
+    /// An import's request failed, or its answer was lost, and so did the
+    /// sync that says which items arrived, and why. Nothing more is sent
+    /// until a sync does (app/transfer.rs, `save_import`).
+    ImportUnsure { why: Box<Error> },
     /// The person stopped a file's upload. The apps show nothing for it.
     Canceled,
     /// Unlocking with a PIN: that wasn't the PIN, and how many tries are
@@ -222,7 +226,18 @@ impl Error {
     /// Whether this device couldn't reach the server: offline, or the
     /// server is down. The apps then say they show this device's copy.
     pub fn offline(&self) -> bool {
-        matches!(self, Error::Network { .. })
+        match self {
+            Error::ImportUnsure { why } => why.offline(),
+            e => matches!(e, Error::Network { .. }),
+        }
+    }
+
+    /// Whether the session ended, and the person has to sign in again.
+    pub fn signed_out(&self) -> bool {
+        match self {
+            Error::ImportUnsure { why } => why.signed_out(),
+            e => *e == Error::SignedOut,
+        }
     }
 
     /// Whether it's about the server's address rather than the person's
@@ -408,6 +423,9 @@ impl fmt::Display for Error {
             Error::KeyPin(KeyPin::TooShort) => write!(f, "A security key's PIN has at least 4 characters."),
             Error::KeyPin(KeyPin::TooLong) => write!(f, "That's longer than a security key's PIN can be."),
             Error::KeyPin(KeyPin::NotAPin) => write!(f, "That can't be a security key's PIN. Check what you typed."),
+            // Signing in forgets the import.
+            Error::ImportUnsure { why } if why.signed_out() => write!(f, "{why} PassBundle can't tell which items arrived until it can sync. Once you've signed in, check what's there before you import the file again."),
+            Error::ImportUnsure { why } => write!(f, "{why} PassBundle can't tell which items arrived until it can sync, so Import again syncs first, then brings in the rest."),
             Error::Canceled => write!(f, "The upload was canceled."),
             Error::WrongPin { left: 1 } => write!(f, "That PIN isn't right. 1 try left."),
             Error::WrongPin { left } => write!(f, "That PIN isn't right. {left} tries left."),
@@ -533,6 +551,12 @@ mod tests {
             },
             Error::SsoNoMasterPassword {
                 web_vault: "https://vault.example.test".into(),
+            },
+            Error::ImportUnsure {
+                why: Box::new(Error::Status(502)),
+            },
+            Error::ImportUnsure {
+                why: Box::new(Error::SignedOut),
             },
         ]
         .map(|e| e.to_string());

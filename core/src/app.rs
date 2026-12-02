@@ -1354,6 +1354,7 @@ impl App {
         // The server may have issued a new refresh token.
         keep_refresh_token(&*self.secrets, &self.store, settings, session);
         self.vault = Some(Vault::open(&sync, session.user_key().clone())?);
+        self.look_for_imported(&sync);
         self.forget_deleted();
         self.forget_deleted_sends();
         // A server without them, or one that's gone for a moment, leaves the
@@ -2483,8 +2484,10 @@ impl App {
     /// vault doesn't have it. Then syncs. Firefox's Primary Passwords, by
     /// profile id, are used for this read only. Nothing is read when the
     /// account is locked, has no session, or an organization keeps its items
-    /// out of Personal. A request the server refuses partway leaves the
-    /// batches before it saved: importing again leaves those out.
+    /// out of Personal. A request that fails may have saved some of them:
+    /// importing again leaves out what's there, and it syncs first, so
+    /// that's what's on the server now, even when the sync after the failure
+    /// didn't come through. Nothing is read if that sync fails.
     #[cfg(not(phone))]
     pub fn import_from_browsers(
         &mut self,
@@ -2510,6 +2513,7 @@ impl App {
         {
             return Err(REMOVED_KIND);
         }
+        self.sync()?;
         let gathered = import::gather(home, keys, chosen, primary_passwords);
         let vault = self.vault.as_ref().ok_or(Error::SignedOut)?;
         let plan = import::plan(vault, gathered.logins);

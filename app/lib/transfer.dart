@@ -556,19 +556,23 @@ class _ImportDialogState extends State<ImportDialog> {
     final answer = await whileBusy(() => Core.importSave(destination));
     if (!mounted) return;
     if (!answer.ok) {
+      // Every try's, not only this one's. With "unsure", the core's words
+      // say that Import again syncs first: fewer may be left.
       final saved = (answer.body['saved'] as num? ?? 0).toInt();
+      final remaining = answer.body['left'] ?? summary['items'];
+      final left = (remaining as num? ?? 0).toInt();
+      final rest = answer.body['unsure'] == true
+          ? ''
+          : ' Import again brings in the other $left.';
       setState(() {
-        stage = _Stage.summary;
+        // The core gave the import up, and says to choose the file again.
+        stage = left == 0 ? _Stage.choosing : _Stage.summary;
         error = saved == 0
             ? answer.error
-            : '${_items(saved)} came in before this: ${answer.error} Import again brings in the rest.';
-        if (saved > 0) {
-          summary = {
-            ...summary,
-            'items': ((summary['items'] as num? ?? 0) - saved).toInt(),
-          };
-        }
+            : '${_items(saved)} came in before this: ${answer.error}$rest';
+        summary = {...summary, 'items': left};
       });
+      if (left == 0) await Core.forgetPicked();
       return;
     }
     added = (answer.body['added'] as num? ?? 0).toInt();

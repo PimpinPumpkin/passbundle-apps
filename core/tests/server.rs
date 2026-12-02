@@ -58,6 +58,8 @@ fn new_email(prefix: &str) -> String {
 
 #[path = "support/attachment.rs"]
 mod attachment;
+#[path = "support/losing_proxy.rs"]
+mod losing_proxy;
 #[path = "support/sign_up.rs"]
 mod support;
 
@@ -5148,6 +5150,88 @@ fn an_export_comes_into_another_account_and_a_browsers_file_into_a_shared_folder
         name.decrypt_string(&org_key).unwrap().as_str(),
         "wiki.example.test"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import whose answers a proxy in front of the server loses, with the
+/// sync after one of them, saved again: each item is there once, and so is
+/// each folder, in Personal and in an organization's shared folder. The
+/// server keeps the encrypted names the core sent, as they were sent.
+#[test]
+fn an_import_whose_answers_are_lost_is_saved_once() {
+    use losing_proxy::{Lose, LosingProxy};
+    use passbundle_core::app::Destination;
+    use passbundle_core::import::Format;
+
+    let Some(server) = server() else { return };
+    let proxy = LosingProxy::to(&std::env::var("PB_TEST_SERVER").unwrap());
+    let email = new_email("once");
+    sign_up(&server, &email);
+    let mut app = signed_in_app(&proxy.url, &email);
+    let mut session = sign_in(&server, &email);
+    let (org, _) = new_organization(&server, &mut session, &email);
+    app.sync().unwrap();
+    let (it, ..) = app
+        .import_shared_folders()
+        .into_iter()
+        .find(|(_, name, o, _)| name == "IT" && *o == org)
+        .unwrap();
+
+    let dir = std::env::temp_dir().join(format!("pb-core-once-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("export.json");
+    // Two with the same contents, and a folder with nothing in it.
+    let items: Vec<_> = ["Bank", "Bank", "Forum"]
+        .iter()
+        .map(|name| {
+            json!({
+                "type": 1, "name": name, "folderId": "f2",
+                "login": { "username": "ana", "password": "not-a-real-password-o1" },
+            })
+        })
+        .collect();
+    let export = json!({
+        "encrypted": false,
+        "folders": [{ "id": "f1", "name": "Work" }, { "id": "f2", "name": "Work/Servers" }],
+        "items": items,
+    });
+    std::fs::write(&file, export.to_string()).unwrap();
+    let names = |app: &App, shared: bool| {
+        let mut names: Vec<String> = app
+            .vault()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| i.organization_id.is_some() == shared)
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // The folder's answer, then the import's with the sync after it.
+    app.read_import(Format::Json, &file, None).unwrap();
+    proxy.lose("/api/folders", Lose::Answer);
+    assert!(app.save_import(&Destination::Personal).is_err());
+    proxy.lose("/api/ciphers/import", Lose::Answer);
+    proxy.lose("/api/sync", Lose::Nothing);
+    proxy.lose("/api/sync", Lose::Request);
+    let unsure = app.save_import(&Destination::Personal).unwrap_err();
+    assert!(matches!(unsure, Error::ImportUnsure { .. }), "{unsure}");
+    assert!(proxy.lost_all());
+    assert_eq!(app.save_import(&Destination::Personal).unwrap().added, 3);
+    assert_eq!(names(&app, false), ["Bank", "Bank", "Forum"]);
+    let mut folders: Vec<&String> = app.vault().unwrap().folders.values().collect();
+    folders.sort();
+    assert_eq!(folders, ["Work", "Work/Servers"]);
+
+    // Into the shared folder: the sync after the lost answer shows them all.
+    app.read_import(Format::Json, &file, None).unwrap();
+    proxy.lose("/api/ciphers/import-organization", Lose::AnswerAs502);
+    let saved = app.save_import(&Destination::SharedFolder(it)).unwrap();
+    assert!(proxy.lost_all());
+    assert_eq!(saved.added, 3);
+    assert_eq!(names(&app, true), ["Bank", "Bank", "Forum"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
