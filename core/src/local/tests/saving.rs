@@ -698,7 +698,7 @@ fn choosing_a_previous_copy_stopped_anywhere_keeps_the_damaged_file_and_never_lo
         choose,
         |case, what| after_choosing(case, what, &damaged_file),
     );
-    println!("choosing a previous copy, {way} and copying: {stops} stops");
+    println!("choosing a previous copy, {way}, then with links refused: {stops} stops");
 }
 
 #[test]
