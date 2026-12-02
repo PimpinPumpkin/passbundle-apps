@@ -1,0 +1,768 @@
+//! A local vault, as the app uses one (the meta repo's DESIGN.md, "A local
+//! vault in the core (piece 4)"): made, opened, locked, deleted, and given a
+//! new master password, with its items and folders, and every change saved
+//! by piece 3 and merged with what another PassBundle saved meanwhile.
+//!
+//! It has no server, session, or token, and none of an account's calls
+//! (`App`'s), so nothing that needs one can be called on it. These don't
+//! compile:
+//!
+//! ```compile_fail,E0599
+//! fn f(vault: &mut passbundle_core::local::LocalVault) {
+//!     vault.sign_out();
+//! }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! fn f(vault: &mut passbundle_core::local::LocalVault) {
+//!     let _ = vault.sync();
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! fn f(vault: &passbundle_core::local::LocalVault) {
+//!     let _: &passbundle_core::server::Server = &vault.server;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! fn f(vault: &passbundle_core::local::LocalVault) {
+//!     let _: &passbundle_core::server::Session = &vault.session;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! fn f(vault: &mut passbundle_core::local::LocalVault) {
+//!     let _: &mut passbundle_core::app::App = vault;
+//! }
+//! ```
+//!
+//! What it does have compiles, so the ones above fail for what they name:
+//!
+//! ```
+//! fn f(vault: &mut passbundle_core::local::LocalVault) {
+//!     vault.lock();
+//!     let _ = vault.is_unlocked();
+//!     let _ = vault.vault();
+//! }
+//! ```
+
+use std::fmt;
+
+use zeroize::Zeroizing;
+
+use super::edit::{folder_of, Change, List, Refused, Step};
+use super::{
+    items, json, Body, CantSet, FileError, FolderId, KeepError, Kept, Local, MasterPassword,
+    NewMasterPassword, Opening, Previous, PreviousCopy, Unlocked,
+};
+use crate::crypto::SymmetricKey;
+use crate::vault::{now_iso8601, Item, ItemDraft, ItemKind, Vault};
+
+/// How many times a change is made again on another process's save before
+/// it gives up: each try takes the lock again.
+const TRIES: usize = 5;
+
+/// A local vault, locked or unlocked. Locked, it's only where it is.
+pub struct LocalVault {
+    local: Local,
+    id: FolderId,
+    open: Option<Open>,
+    /// Wrong master passwords since it last opened, in memory.
+    wrong_tries: u32,
+    /// Counts each time the master password is given for an item that asks
+    /// for it again, or forgotten (locking), as `App::grant` does: an editor
+    /// opened under one grant can't save under another.
+    grant: u64,
+}
+
+/// What's in memory while it's unlocked, all of it dropped (and wiped) when
+/// it locks.
+struct Open {
+    /// Its keys, and the MAC of the file this process last opened or saved.
+    kept: Kept,
+    /// The body as of then: what each change is made from.
+    body: Body,
+    /// Its items and folders, opened.
+    vault: Vault,
+    /// The item the master password, asked for again, was given for.
+    reprompted: Option<String>,
+    /// Previous copies that open with an old master password and couldn't
+    /// be deleted.
+    old_copies: Vec<PreviousCopy>,
+}
+
+/// Why something wasn't done to a local vault. Whatever it is, nothing was
+/// saved unless it says so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalError {
+    /// It's locked.
+    Locked,
+    /// That isn't its master password, and how many wrong ones in a row.
+    /// `unknown_character`: what was typed has a character this app's
+    /// Unicode doesn't know, so a newer PassBundle may open it.
+    WrongPassword {
+        unknown_character: bool,
+        tries: u32,
+    },
+    /// A new master password that can't be set, and the first reason.
+    CantSet(CantSet),
+    /// Its `vault` isn't there (`why` is None) or isn't whole: the newest
+    /// whole previous copy, if any, is a choice (`Local::use_previous`).
+    NotWhole {
+        why: Option<FileError>,
+        previous: Option<Previous>,
+    },
+    /// Another PassBundle changed this item (or folder) since this one last
+    /// opened or saved the vault. Nothing was saved, and the vault shows
+    /// what's on the disk now.
+    Changed {
+        id: String,
+        folder: bool,
+    },
+    /// Another PassBundle saved the vault under a new master password.
+    /// Nothing was saved, and it's locked: open it with the new one.
+    NewPassword,
+    /// Another PassBundle is saving the vault, or kept saving it.
+    Busy,
+    /// The change is in the vault's file, but the disk didn't confirm it's
+    /// kept, so a power cut could bring back the one before. The vault in
+    /// memory has it. `new_password`: it was a new master password, which
+    /// is the one in use now.
+    NotConfirmed {
+        new_password: bool,
+    },
+    /// What's on the disk is an older save than the one open here, or one
+    /// that went another way. Nothing changed.
+    Older,
+    /// The vault isn't on this device anymore.
+    Missing,
+    /// The vault's file on the disk isn't whole, or something other than
+    /// PassBundle changed it. Nothing changed.
+    OnDisk(FileError),
+    /// Something other than PassBundle's own files is in the vault's
+    /// folder where one of them should be. Nothing changed.
+    NotOurs,
+    /// The disk couldn't be written (`full`: it's out of space).
+    Disk {
+        full: bool,
+    },
+    /// What was saved didn't read back the same. The vault is as it was.
+    ReadBack,
+    /// The file refuses it: too large, saved as many times as it can be,
+    /// settings it doesn't take, or not enough memory.
+    File(FileError),
+    NoSuchItem,
+    NoSuchFolder,
+    /// The item asks for the master password first.
+    MasterPasswordFirst,
+    /// SSH keys and upstream's newer kinds: the app can't edit them yet.
+    CantEditKind,
+    /// A kind of item a newer PassBundle made.
+    NewerKind,
+    /// A local vault has no organizations.
+    NoOrganizations,
+    /// A folder needs a name.
+    FolderName,
+    /// What the core's item code says (a reserved field's name, say).
+    Core(crate::Error),
+}
+
+impl From<KeepError> for LocalError {
+    fn from(error: KeepError) -> Self {
+        match error {
+            KeepError::Busy => LocalError::Busy,
+            // Made again on it by `commit`; anywhere else, nothing was saved.
+            KeepError::Newer(_) => LocalError::Busy,
+            KeepError::NewPassword => LocalError::NewPassword,
+            KeepError::Older => LocalError::Older,
+            KeepError::Missing => LocalError::Missing,
+            KeepError::OnDisk(why) => LocalError::OnDisk(why),
+            KeepError::NotOurs | KeepError::IsAVault => LocalError::NotOurs,
+            KeepError::Refused(why) => LocalError::File(why),
+            KeepError::Io(kind) => LocalError::Disk {
+                full: kind == std::io::ErrorKind::StorageFull,
+            },
+            KeepError::ReadBack => LocalError::ReadBack,
+            KeepError::NotConfirmed => LocalError::NotConfirmed {
+                new_password: false,
+            },
+        }
+    }
+}
+
+impl From<FileError> for LocalError {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::Io(kind) => LocalError::Disk {
+                full: kind == std::io::ErrorKind::StorageFull,
+            },
+            FileError::WrongPassword { unknown_character } => LocalError::WrongPassword {
+                unknown_character,
+                tries: 0,
+            },
+            why => LocalError::File(why),
+        }
+    }
+}
+
+impl LocalVault {
+    /// Makes a vault in `local/`, under a new master password (checked as
+    /// `NewMasterPassword::for_setting` checks it, in NFC), named `name`,
+    /// with nothing in it. It's unlocked.
+    pub fn make(local: &Local, password: &[u8], name: &str) -> Result<LocalVault, LocalError> {
+        let password = NewMasterPassword::for_setting(password).map_err(LocalError::CantSet)?;
+        let keys = Unlocked::create(&password)?;
+        let name = keys.user_key().encrypt_str(name.trim()).to_string();
+        let text = format!(
+            r#"{{"name":{},"folders":[],"ciphers":[],"removed":[],"files":[]}}"#,
+            serde_json::to_string(&name).expect("a string")
+        );
+        let body = Body::new(Zeroizing::new(text))?;
+        let kept = local.make(&keys, &body)?;
+        let mut vault = LocalVault::locked(local, kept.id().clone());
+        vault.opened(kept, body);
+        Ok(vault)
+    }
+
+    /// A vault in `local/`, locked.
+    pub fn locked(local: &Local, id: FolderId) -> LocalVault {
+        LocalVault {
+            local: local.clone(),
+            id,
+            open: None,
+            wrong_tries: 0,
+            grant: 0,
+        }
+    }
+
+    /// Its folder, as this device names it.
+    pub fn id(&self) -> &FolderId {
+        &self.id
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Its items and folders, while it's unlocked.
+    pub fn vault(&self) -> Option<&Vault> {
+        self.open.as_ref().map(|open| &open.vault)
+    }
+
+    /// Its name, while it's unlocked.
+    pub fn name(&self) -> Option<String> {
+        let open = self.open.as_ref()?;
+        items::name(&open.body, open.kept.vault().user_key())
+    }
+
+    /// Previous copies that open with an old master password, which a
+    /// stopped new password left and that couldn't be deleted yet.
+    pub fn old_copies(&self) -> &[PreviousCopy] {
+        self.open.as_ref().map_or(&[], |open| &open.old_copies)
+    }
+
+    /// Opens it with its master password, as typed: in NFC, so however a
+    /// character was typed. A wrong one counts, until one opens it. Then
+    /// what a stopped new master password left is finished.
+    pub fn unlock(&mut self, typed: &[u8]) -> Result<(), LocalError> {
+        if self.open.is_some() {
+            return Ok(());
+        }
+        let mut whole = self.whole()?;
+        let opened = MasterPassword::for_opening(typed).and_then(|password| whole.open(&password));
+        match opened {
+            Ok((kept, body)) => {
+                self.opened(kept, body);
+                Ok(())
+            }
+            Err(FileError::WrongPassword { unknown_character }) => {
+                self.wrong_tries = self.wrong_tries.saturating_add(1);
+                Err(LocalError::WrongPassword {
+                    unknown_character,
+                    tries: self.wrong_tries,
+                })
+            }
+            Err(why) => Err(why.into()),
+        }
+    }
+
+    /// Opens it with its user key, which a PIN or biometrics will give
+    /// (piece 8), and the tests.
+    pub fn unlock_with_key(&mut self, user_key: &SymmetricKey) -> Result<(), LocalError> {
+        if self.open.is_some() {
+            return Ok(());
+        }
+        let (kept, body) = self.whole()?.open_with_key(user_key)?;
+        self.opened(kept, body);
+        Ok(())
+    }
+
+    /// Its `vault`, whole, up to its password.
+    fn whole(&self) -> Result<Box<super::Whole>, LocalError> {
+        match self.local.open(&self.id)? {
+            Opening::Whole(whole) => Ok(whole),
+            Opening::NotWhole { why, previous } => Err(LocalError::NotWhole { why, previous }),
+        }
+    }
+
+    /// Now open: its items opened, and what a stopped new password left
+    /// deleted where it can be.
+    fn opened(&mut self, kept: Kept, body: Body) {
+        let vault = items::opened(&body, kept.vault().vault_id(), kept.vault().user_key());
+        let old_copies = match kept.finish_new_password() {
+            Ok(Some(left)) => left,
+            // Held, or not the vault in memory: the next opening tries.
+            Ok(None) | Err(_) => Vec::new(),
+        };
+        self.wrong_tries = 0;
+        self.open = Some(Open {
+            kept,
+            body,
+            vault,
+            reprompted: None,
+            old_copies,
+        });
+    }
+
+    /// Locks it: its keys, body, and items are dropped, each wiped.
+    pub fn lock(&mut self) {
+        if self.open.take().is_some() {
+            self.grant += 1;
+        }
+    }
+
+    /// Its user key, for the tests.
+    #[cfg(test)]
+    pub(super) fn user_key(&self) -> Option<&SymmetricKey> {
+        Some(self.open.as_ref()?.kept.vault().user_key())
+    }
+
+    /// Its body's JSON, for the tests.
+    #[cfg(test)]
+    pub(super) fn body_text(&self) -> Option<&str> {
+        Some(self.open.as_ref()?.body.text())
+    }
+
+    fn unlocked(&self) -> Result<&Open, LocalError> {
+        self.open.as_ref().ok_or(LocalError::Locked)
+    }
+
+    /// Whether `typed` is its master password, in NFC, checked with the
+    /// vault's own salt and KDF settings against the key in memory.
+    pub fn check_master_password(&self, typed: &[u8]) -> Result<(), LocalError> {
+        let open = self.unlocked()?;
+        let password = MasterPassword::for_opening(typed)?;
+        if open.kept.vault().is_master_password(&password)? {
+            Ok(())
+        } else {
+            Err(LocalError::WrongPassword {
+                unknown_character: password.unknown_character(),
+                tries: 0,
+            })
+        }
+    }
+
+    /// Deletes the vault, its folder and everything in it, once its master
+    /// password (in NFC) is given: checked against the key in memory, or,
+    /// locked, by opening the file with it. Piece 3's `Local::delete` is
+    /// the only function that deletes a vault's folder; a vault whose
+    /// password is forgotten goes through it without this, from the screens
+    /// once its name and "delete" are typed (piece 7).
+    pub fn delete(&mut self, typed: &[u8]) -> Result<(), LocalError> {
+        if self.open.is_some() {
+            self.check_master_password(typed)?;
+        } else {
+            let password = MasterPassword::for_opening(typed)?;
+            match self.whole()?.open(&password) {
+                Ok(_) => {}
+                Err(FileError::WrongPassword { unknown_character }) => {
+                    return Err(LocalError::WrongPassword {
+                        unknown_character,
+                        tries: 0,
+                    })
+                }
+                Err(why) => return Err(why.into()),
+            }
+        }
+        self.local.delete(&self.id)?;
+        self.lock();
+        Ok(())
+    }
+
+    /// A new master password: the current one typed again (never a PIN or
+    /// biometrics), then the new one's checks, both in NFC. Every value is
+    /// encrypted again under a new user key where it is, and saved as one
+    /// save; if another PassBundle saved since, the new password is set on
+    /// what it saved. Gives the previous copies that still open with the
+    /// old password and couldn't be deleted.
+    pub fn change_password(
+        &mut self,
+        current: &[u8],
+        new: &[u8],
+    ) -> Result<Vec<PreviousCopy>, LocalError> {
+        self.check_master_password(current)?;
+        let new = NewMasterPassword::for_setting(new).map_err(LocalError::CantSet)?;
+        for _ in 0..TRIES {
+            let open = self.open.as_mut().ok_or(LocalError::Locked)?;
+            let (keys, body) = open.kept.vault().change_password(&open.body, &new)?;
+            match open.kept.change_to(&keys, &body) {
+                Ok(left) => {
+                    open.moved_on(body);
+                    open.old_copies = left.clone();
+                    return Ok(left);
+                }
+                Err(KeepError::Newer(newer)) => {
+                    let body = open.kept.take(*newer);
+                    open.moved_on(body);
+                }
+                Err(KeepError::NewPassword) => {
+                    self.lock();
+                    return Err(LocalError::NewPassword);
+                }
+                Err(KeepError::NotConfirmed) => {
+                    open.moved_on(body);
+                    return Err(LocalError::NotConfirmed { new_password: true });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(LocalError::Busy)
+    }
+
+    /// Saves a change, made on the body as this process last opened or
+    /// saved it. When another PassBundle saved since, its save becomes the
+    /// vault here and the change is made again on it, refused if anything
+    /// it touches isn't what it had.
+    fn commit(&mut self, change: &Change) -> Result<(), LocalError> {
+        for _ in 0..TRIES {
+            let open = self.open.as_mut().ok_or(LocalError::Locked)?;
+            let text = change
+                .made_on(open.body.text())
+                .map_err(|refused| match refused {
+                    Refused::Changed(list, id) => LocalError::Changed {
+                        id,
+                        folder: list == List::Folders,
+                    },
+                    Refused::Damaged => LocalError::OnDisk(FileError::Damaged),
+                    Refused::NoMemory => LocalError::File(FileError::NoMemory),
+                })?;
+            let body = Body::new(text)?;
+            match open.kept.save(&body) {
+                Ok(()) => {
+                    open.moved_on(body);
+                    return Ok(());
+                }
+                Err(KeepError::Newer(newer)) => {
+                    let body = open.kept.take(*newer);
+                    open.moved_on(body);
+                }
+                Err(KeepError::NewPassword) => {
+                    self.lock();
+                    return Err(LocalError::NewPassword);
+                }
+                Err(KeepError::NotConfirmed) => {
+                    open.moved_on(body);
+                    return Err(LocalError::NotConfirmed {
+                        new_password: false,
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(LocalError::Busy)
+    }
+
+    /// `commit`, for the tests' own changes.
+    #[cfg(test)]
+    pub(super) fn commit_for_tests(&mut self, change: &Change) -> Result<(), LocalError> {
+        self.commit(change)
+    }
+
+    /// Whether an item's secrets may leave the core now: it doesn't ask for
+    /// the master password again, or it was given for it.
+    pub fn may_use(&self, item: &Item) -> bool {
+        item.kept.reprompt == 0
+            || self
+                .open
+                .as_ref()
+                .is_some_and(|open| open.reprompted.as_deref() == Some(item.id.as_str()))
+    }
+
+    /// Which giving of the master password is current (`App::grant`).
+    pub fn grant(&self) -> u64 {
+        self.grant
+    }
+
+    /// Checks the master password, in NFC, for an item that asks for it
+    /// again; if it's right, that item's secrets may be used (`may_use`).
+    pub fn confirm_master_password(&mut self, id: &str, typed: &[u8]) -> Result<(), LocalError> {
+        self.unlocked()?
+            .vault
+            .item(id)
+            .ok_or(LocalError::NoSuchItem)?;
+        self.check_master_password(typed)?;
+        let open = self.open.as_mut().ok_or(LocalError::Locked)?;
+        open.reprompted = Some(id.to_owned());
+        self.grant += 1;
+        Ok(())
+    }
+
+    /// Saves an item, new (no id) or edited, as the editor gives it, and
+    /// answers its id. Checked first as `App::save` checks an account's own
+    /// items. A new item gets an id and its dates; an edit is put into the
+    /// item's stored text, keeping what it doesn't write.
+    pub fn save(&mut self, id: Option<&str>, draft: &ItemDraft) -> Result<String, LocalError> {
+        let open = self.unlocked()?;
+        let vault = &open.vault;
+        if draft.organization_id.is_some() {
+            return Err(LocalError::NoOrganizations);
+        }
+        if draft
+            .folder_id
+            .as_ref()
+            .is_some_and(|folder| !vault.folders.contains_key(folder))
+        {
+            return Err(LocalError::NoSuchFolder);
+        }
+        let editing = match id {
+            Some(id) => Some(vault.item(id).ok_or(LocalError::NoSuchItem)?),
+            None => None,
+        };
+        if let Some(item) = editing {
+            match item.kind {
+                ItemKind::Login | ItemKind::SecureNote | ItemKind::Card | ItemKind::Identity => {}
+                ItemKind::Other(_) => return Err(LocalError::NewerKind),
+                _ => return Err(LocalError::CantEditKind),
+            }
+            // The editor reveals the item's secrets into its fields: before
+            // the master password is given, they'd be saved empty.
+            if !self.may_use(item) {
+                return Err(LocalError::MasterPasswordFirst);
+            }
+        }
+        let request = vault
+            .encrypt_item(draft, editing)
+            .map_err(LocalError::Core)?;
+        let now = now_iso8601();
+        let unreadable = LocalError::OnDisk(FileError::Damaged);
+        let step = match editing {
+            None => {
+                let id = uuid::Uuid::new_v4().to_string();
+                Step {
+                    list: List::Items,
+                    now: Some(items::new_item(&request, &id, &now).ok_or(unreadable)?),
+                    id,
+                    was: None,
+                }
+            }
+            Some(item) => {
+                let was = open.text_of(List::Items, &item.id)?;
+                let key = vault.item_value_key(item).map_err(LocalError::Core)?;
+                let now = items::edited(&was, &request, &now, key).ok_or(unreadable)?;
+                Step {
+                    list: List::Items,
+                    id: item.id.clone(),
+                    was: Some(was),
+                    now: Some(now),
+                }
+            }
+        };
+        let id = step.id.clone();
+        self.commit(&Change::of(step))?;
+        Ok(id)
+    }
+
+    /// Makes a folder, its name under the user key, and answers its id.
+    pub fn create_folder(&mut self, name: &str) -> Result<String, LocalError> {
+        let name = folder_name(name)?;
+        let open = self.unlocked()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let encrypted = open.kept.vault().user_key().encrypt_str(name);
+        let step = Step {
+            list: List::Folders,
+            id: id.clone(),
+            was: None,
+            now: Some(items::new_folder(&id, &encrypted, &now_iso8601())),
+        };
+        self.commit(&Change::of(step))?;
+        Ok(id)
+    }
+
+    /// Renames a folder: the rest of its text stays.
+    pub fn rename_folder(&mut self, id: &str, name: &str) -> Result<(), LocalError> {
+        let name = folder_name(name)?;
+        let open = self.unlocked()?;
+        if !open.vault.folders.contains_key(id) {
+            return Err(LocalError::NoSuchFolder);
+        }
+        let was = open.text_of(List::Folders, id)?;
+        let key = open.kept.vault().user_key();
+        let fresh = serde_json::json!({
+            "name": key.encrypt_str(name).to_string(),
+            "revisionDate": now_iso8601(),
+        });
+        let now = items::merged(&was, fresh.as_object().expect("an object"), key)
+            .ok_or(LocalError::OnDisk(FileError::Damaged))?;
+        let step = Step {
+            list: List::Folders,
+            id: id.to_owned(),
+            was: Some(was),
+            now: Some(now),
+        };
+        self.commit(&Change::of(step))
+    }
+
+    /// Deletes a folder for good: each item in it goes in no folder, and the
+    /// folder's id and date go in `removed`.
+    pub fn delete_folder(&mut self, id: &str) -> Result<(), LocalError> {
+        let open = self.unlocked()?;
+        let was = open.text_of(List::Folders, id)?;
+        let now = now_iso8601();
+        let key = open.kept.vault().user_key();
+        let to_none = serde_json::json!({ "folderId": null, "revisionDate": now });
+        let mut steps = vec![Step {
+            list: List::Folders,
+            id: id.to_owned(),
+            was: Some(was),
+            now: None,
+        }];
+        let mut had = Vec::new();
+        for (item, text) in open.items_in(id) {
+            let moved = items::merged(&text, to_none.as_object().expect("an object"), key)
+                .ok_or(LocalError::OnDisk(FileError::Damaged))?;
+            had.push(item.clone());
+            steps.push(Step {
+                list: List::Items,
+                id: item,
+                was: Some(text),
+                now: Some(moved),
+            });
+        }
+        let change = Change {
+            steps,
+            removed: vec![(id.to_owned(), now)],
+            emptied: vec![(id.to_owned(), had)],
+        };
+        self.commit(&change)
+    }
+}
+
+impl Open {
+    /// Takes `body` as what's on the disk now, with its items opened.
+    fn moved_on(&mut self, body: Body) {
+        let keys = self.kept.vault();
+        self.vault = items::opened(&body, keys.vault_id(), keys.user_key());
+        self.body = body;
+    }
+
+    /// An item's or a folder's text in the body, as it's written.
+    fn text_of(&self, list: List, id: &str) -> Result<String, LocalError> {
+        let missing = match list {
+            List::Items => LocalError::NoSuchItem,
+            List::Folders => LocalError::NoSuchFolder,
+        };
+        let name = match list {
+            List::Items => "ciphers",
+            List::Folders => "folders",
+        };
+        let mut found = Vec::new();
+        json::each_field(self.body.text(), |field, value| {
+            if field == name {
+                json::each_element(value, |element| {
+                    if super::edit::id_of(element).as_deref() == Some(id) {
+                        found.push(element.to_owned());
+                    }
+                    true
+                });
+            }
+            true
+        });
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            _ => Err(missing),
+        }
+    }
+
+    /// The items in a folder, by id, with each one's text.
+    fn items_in(&self, folder: &str) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        json::each_field(self.body.text(), |field, value| {
+            if field == "ciphers" {
+                json::each_element(value, |element| {
+                    if folder_of(element).as_deref() == Some(folder) {
+                        if let Some(id) = super::edit::id_of(element) {
+                            found.push((id, element.to_owned()));
+                        }
+                    }
+                    true
+                });
+            }
+            true
+        });
+        found
+    }
+}
+
+/// A folder's name: what was typed, trimmed, and not empty.
+fn folder_name(name: &str) -> Result<&str, LocalError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(LocalError::FolderName);
+    }
+    Ok(name)
+}
+
+impl fmt::Debug for LocalVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalVault")
+            .field("id", &self.id)
+            .field("unlocked", &self.open.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for LocalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LocalError::Locked => write!(f, "This vault is locked. Open it with its master password."),
+            LocalError::WrongPassword { unknown_character: true, .. } => write!(f, "That master password isn't right, or it has a character this version of PassBundle doesn't know. Update PassBundle, then try again."),
+            LocalError::WrongPassword { tries, .. } if *tries >= 3 => write!(f, "That master password isn't right. If you're sure it is, this vault's file may have been changed: restore a backup of it."),
+            LocalError::WrongPassword { .. } => write!(f, "That master password isn't right."),
+            LocalError::CantSet(CantSet::NotText) => write!(f, "This password has a character that can't be used. Type it again."),
+            LocalError::CantSet(CantSet::Unassigned) => write!(f, "This password has a character PassBundle doesn't know yet. Use another."),
+            LocalError::CantSet(CantSet::TooShort) => write!(f, "Use at least 12 characters."),
+            LocalError::CantSet(CantSet::NotStrong) => write!(f, "This password is too easy to guess. Make it longer, or use Suggest one."),
+            LocalError::CantSet(CantSet::NoMemory) | LocalError::File(FileError::NoMemory) => write!(f, "This device doesn't have enough free memory right now. Close other apps, then try again."),
+            LocalError::NotWhole { previous: Some(_), .. } => write!(f, "This vault's file is damaged or missing. PassBundle can open its newest earlier copy instead."),
+            LocalError::NotWhole { previous: None, .. } => write!(f, "This vault's file is damaged or missing, and there's no earlier copy of it here. Restore a backup of it."),
+            LocalError::Changed { folder: false, .. } => write!(f, "This item was changed in another PassBundle window, so this wasn't saved. It shows what's saved now. Make your change again."),
+            LocalError::Changed { folder: true, .. } => write!(f, "This folder was changed in another PassBundle window, so this wasn't saved. It shows what's saved now. Try again."),
+            LocalError::NewPassword => write!(f, "This vault's master password was changed in another PassBundle window, so this wasn't saved. Open the vault with the new master password."),
+            LocalError::Busy => write!(f, "Another PassBundle window is saving this vault. Try again in a moment."),
+            LocalError::NotConfirmed { new_password: false } => write!(f, "This device didn't confirm the save, so it may be lost if the power goes. Save again to be sure."),
+            LocalError::NotConfirmed { new_password: true } => write!(f, "Your new master password is the one in use, but this device didn't confirm the save. If the power goes before you change something else, the old master password may open the vault instead."),
+            LocalError::Older => write!(f, "The copy of this vault on this device is older than the one open here, so nothing was saved. Lock the vault, then open it again."),
+            LocalError::Missing => write!(f, "This vault isn't on this device anymore."),
+            LocalError::OnDisk(_) => write!(f, "This vault's file on this device is damaged, or something other than PassBundle changed it, so nothing was saved. Lock the vault, then open it again."),
+            LocalError::NotOurs => write!(f, "Something other than PassBundle's own files is in this vault's folder, so nothing was changed."),
+            LocalError::Disk { full: true } => write!(f, "This device is out of space, so nothing was saved. Free some space, then try again."),
+            LocalError::Disk { full: false } => write!(f, "PassBundle couldn't save to this device, so nothing was saved. Try again."),
+            LocalError::ReadBack => write!(f, "What PassBundle saved didn't read back the same, so it kept the vault as it was. Check this device's storage, then try again."),
+            LocalError::File(FileError::TooLarge) => write!(f, "This is more than a vault can hold, so it wasn't saved."),
+            LocalError::File(FileError::NoMoreSaves) => write!(f, "This vault can't be saved again. Export it, then import the export into a new vault."),
+            LocalError::File(FileError::ValueDoesntOpen) => write!(f, "Something in this vault doesn't open, so its master password wasn't changed."),
+            LocalError::File(_) => write!(f, "This vault's file can't be saved as it is. Lock the vault, then open it again."),
+            LocalError::NoSuchItem => write!(f, "That item isn't here anymore."),
+            LocalError::NoSuchFolder => write!(f, "That folder isn't here anymore."),
+            LocalError::MasterPasswordFirst => write!(f, "This item asks for your master password first."),
+            LocalError::CantEditKind => write!(f, "PassBundle can't edit this kind of item yet."),
+            LocalError::NewerKind => write!(f, "A newer version of PassBundle made this item. Update PassBundle to edit it."),
+            LocalError::NoOrganizations => write!(f, "A vault on this device has no organizations, so an item can't go in one."),
+            LocalError::FolderName => write!(f, "A folder needs a name."),
+            LocalError::Core(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for LocalError {}

@@ -92,69 +92,130 @@ pub struct Attachment {
     pub at: Option<u64>,
 }
 
+/// What's before a file's body, checked: steps 1 to 5.
+struct Head {
+    /// How long the file is.
+    length: u64,
+    signed: Vec<u8>,
+    mac: [u8; MAC],
+    header: Header,
+    /// Where the body starts.
+    body_at: u64,
+}
+
+/// Reads a vault's file from its start through its header, steps 1 to 5:
+/// what's checked before the body is.
+fn read_head<S: Read + Seek>(source: &mut S) -> Result<Head> {
+    // How long it really is, which every length in it is checked
+    // against before anything is read or taken for it.
+    let length = source.seek(SeekFrom::End(0))?;
+    source.seek(SeekFrom::Start(0))?;
+
+    // 1. The signature.
+    let mut signature = [0u8; SIGNATURE.len()];
+    if length < signature.len() as u64 {
+        return Err(FileError::NotAVault);
+    }
+    source.read_exact(&mut signature)?;
+    if signature != SIGNATURE {
+        return Err(FileError::NotAVault);
+    }
+    if length < START as u64 {
+        return Err(FileError::NotWhole);
+    }
+
+    // 2. The version, which is unsigned, as the next length is.
+    let mut number = [0u8; 4];
+    source.read_exact(&mut number)?;
+    let version = number;
+    match u32::from_be_bytes(version) {
+        VERSION => {}
+        0 => return Err(FileError::NotAVault),
+        _ => return Err(FileError::NewerApp),
+    }
+
+    // 3. The header's length, then whether the file has all of it, the
+    // checksum, and the MAC.
+    source.read_exact(&mut number)?;
+    let header_length = match u32::from_be_bytes(number) {
+        0 => return Err(FileError::Damaged),
+        length if length > MOST_HEADER => return Err(FileError::TooLarge),
+        length => length as usize,
+    };
+    // At most 4,096 and the 80 around it, so none of this can wrap.
+    let signed_length = START + header_length;
+    let body_at = (signed_length + CHECKSUM + MAC) as u64;
+    if length < body_at {
+        return Err(FileError::NotWhole);
+    }
+
+    // 4. The checksum.
+    let mut signed = vec![0u8; signed_length];
+    signed[..8].copy_from_slice(&signature);
+    signed[8..12].copy_from_slice(&version);
+    signed[12..START].copy_from_slice(&number);
+    source.read_exact(&mut signed[START..])?;
+    let mut checksum = [0u8; CHECKSUM];
+    source.read_exact(&mut checksum)?;
+    let mut mac = [0u8; MAC];
+    source.read_exact(&mut mac)?;
+    if Sha256::digest(&signed)[..] != checksum {
+        return Err(FileError::Damaged);
+    }
+
+    // 5. The header.
+    let header = Header::parse(&signed[START..])?;
+    Ok(Head {
+        length,
+        signed,
+        mac,
+        header,
+        body_at,
+    })
+}
+
+/// A vault's file's header, read and checked as `Checked::read` reads it,
+/// steps 1 to 5, without reading its body (`read_header`).
+pub(super) struct HeaderOnly {
+    /// Until the file is opened, only the file's word.
+    pub(super) header: Header,
+    signed: Vec<u8>,
+    pub(super) mac: [u8; MAC],
+}
+
+impl HeaderOnly {
+    /// Whether its MAC is right under this user key, in constant time, as
+    /// `Checked::is_made_with` says it.
+    pub(super) fn is_made_with(&self, user_key: &SymmetricKey) -> bool {
+        header_mac(user_key, &self.signed)
+            .verify_slice(&self.mac)
+            .is_ok()
+    }
+}
+
+/// A vault's file's header, without its body: what a previous copy's `key`
+/// is, say, or whether `vault` is still the file a process last opened or
+/// saved.
+pub(super) fn read_header<S: Read + Seek>(mut source: S) -> Result<HeaderOnly> {
+    read_head(&mut source).map(|head| HeaderOnly {
+        header: head.header,
+        signed: head.signed,
+        mac: head.mac,
+    })
+}
+
 impl<S: Read + Seek> Checked<S> {
     /// Reads a vault's file from its start, up to where its master password
     /// is needed.
     pub fn read(mut source: S) -> Result<Checked<S>> {
-        // How long it really is, which every length in it is checked
-        // against before anything is read or taken for it.
-        let length = source.seek(SeekFrom::End(0))?;
-        source.seek(SeekFrom::Start(0))?;
-
-        // 1. The signature.
-        let mut signature = [0u8; SIGNATURE.len()];
-        if length < signature.len() as u64 {
-            return Err(FileError::NotAVault);
-        }
-        source.read_exact(&mut signature)?;
-        if signature != SIGNATURE {
-            return Err(FileError::NotAVault);
-        }
-        if length < START as u64 {
-            return Err(FileError::NotWhole);
-        }
-
-        // 2. The version, which is unsigned, as the next length is.
-        let mut number = [0u8; 4];
-        source.read_exact(&mut number)?;
-        let version = number;
-        match u32::from_be_bytes(version) {
-            VERSION => {}
-            0 => return Err(FileError::NotAVault),
-            _ => return Err(FileError::NewerApp),
-        }
-
-        // 3. The header's length, then whether the file has all of it, the
-        // checksum, and the MAC.
-        source.read_exact(&mut number)?;
-        let header_length = match u32::from_be_bytes(number) {
-            0 => return Err(FileError::Damaged),
-            length if length > MOST_HEADER => return Err(FileError::TooLarge),
-            length => length as usize,
-        };
-        // At most 4,096 and the 80 around it, so none of this can wrap.
-        let signed_length = START + header_length;
-        let body_at = (signed_length + CHECKSUM + MAC) as u64;
-        if length < body_at {
-            return Err(FileError::NotWhole);
-        }
-
-        // 4. The checksum.
-        let mut signed = vec![0u8; signed_length];
-        signed[..8].copy_from_slice(&signature);
-        signed[8..12].copy_from_slice(&version);
-        signed[12..START].copy_from_slice(&number);
-        source.read_exact(&mut signed[START..])?;
-        let mut checksum = [0u8; CHECKSUM];
-        source.read_exact(&mut checksum)?;
-        let mut mac = [0u8; MAC];
-        source.read_exact(&mut mac)?;
-        if Sha256::digest(&signed)[..] != checksum {
-            return Err(FileError::Damaged);
-        }
-
-        // 5. The header.
-        let header = Header::parse(&signed[START..])?;
+        // 1 to 5.
+        let Head {
+            length,
+            signed,
+            mac,
+            header,
+            body_at,
+        } = read_head(&mut source)?;
 
         // 6. The file's length: at least to the body's end, and no more
         // than its attachments allow. Ending partway through those is fine.

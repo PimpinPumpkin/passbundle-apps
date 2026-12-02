@@ -69,6 +69,6 @@ fn encrypted_again(
 /// Whether a string is a type 2 string, or was one and is damaged, which
 /// stops the change: its key won't be there afterward. Anything else is left
 /// as it is, such as a later version's "2.0", which has no parts.
-fn is_type_2(says: &str) -> bool {
+pub(super) fn is_type_2(says: &str) -> bool {
     says.starts_with("2.") && says.contains('|')
 }
