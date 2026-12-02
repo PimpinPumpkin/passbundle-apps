@@ -66,12 +66,19 @@ p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa"
 # sent (src/security_key/client_pin.rs). ICU4X's, with its own data: the
 # standard library has none.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+# Which code points have a character, for a local vault's master password
+# (src/local/password.rs). The same ICU release as icu_normalizer, with its
+# own data: a test there fails if the two have data from different versions
+# of Unicode. Update them only together, and never to older data.
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 # The Public Suffix List, for which logins fill on a website (src/matching.rs).
 psl = "2"
 rand = "0.8"
 rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# raw_value: the local vault file's numbers are checked as they're written
+# (src/local/json.rs), before anything turns them into another form.
+serde_json = { version = "1", features = ["raw_value"] }
 sha1 = "0.10"
 sha2 = "0.10"
 # The core uses it only in src/net.rs. Exactly this version: the test builds' recorder
