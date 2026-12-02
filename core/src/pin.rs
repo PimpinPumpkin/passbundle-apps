@@ -10,7 +10,8 @@
 //!
 //! - PIN key: Argon2id (version 0x13) of the PIN as typed, with a random
 //!   16-byte salt, 32 bytes. v1 writes 64 MiB, 3 passes, 4 lanes, and opens
-//!   nothing weaker (`usable`).
+//!   nothing weaker (`usable`). The core's one Argon2id (kdf.rs), in memory
+//!   reserved first and wiped before it's freed (`Record::memory`).
 //! - Wrapping key: HKDF-Expand-SHA256 with the PIN key as the PRK, 64 bytes,
 //!   its info the label, the server, the account's id there, and its id on
 //!   this device, so a wrapped key opens for no other account, server, or
@@ -19,7 +20,7 @@
 //!   the construction every vault key uses (crypto.rs). A wrong PIN is a MAC
 //!   that doesn't match.
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::Params;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hkdf::Hkdf;
 use rand::RngCore;
@@ -29,6 +30,8 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{EncString, SymmetricKey};
 use crate::error::{Error, Result};
+use crate::kdf;
+use crate::local::memory::Memory;
 use crate::store::Store;
 
 /// The fewest characters a PIN has, and the most.
@@ -109,23 +112,39 @@ impl Cost {
         }
         Ok(())
     }
+
+    /// Argon2id's settings, once they're `usable`.
+    fn params(&self) -> Result<Params> {
+        self.usable()?;
+        Params::new(
+            self.memory_mib * 1024,
+            self.iterations,
+            self.parallelism,
+            Some(32),
+        )
+        .map_err(|_| UNUSABLE)
+    }
+
+    /// Argon2id's memory for these settings, once they're `usable`:
+    /// `NoMemory` if this device doesn't have it free.
+    fn memory(&self) -> Result<Memory> {
+        kdf::reserve(&self.params()?)
+    }
 }
 
 /// The 32-byte PIN key. Never kept.
 fn pin_key(pin: &str, salt: &[u8], cost: Cost) -> Result<Zeroizing<[u8; 32]>> {
-    cost.usable()?;
-    let params = Params::new(
-        cost.memory_mib * 1024,
-        cost.iterations,
-        cost.parallelism,
-        Some(32),
-    )
-    .map_err(|_| UNUSABLE)?;
-    let mut out = Zeroizing::new([0u8; 32]);
-    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(pin.as_bytes(), salt, &mut *out)
-        .map_err(|_| UNUSABLE)?;
-    Ok(out)
+    pin_key_in(pin, salt, cost, &mut cost.memory()?)
+}
+
+/// `pin_key`, in memory reserved for the same cost (`Cost::memory`).
+fn pin_key_in(
+    pin: &str,
+    salt: &[u8],
+    cost: Cost,
+    memory: &mut Memory,
+) -> Result<Zeroizing<[u8; 32]>> {
+    kdf::argon2id(pin.as_bytes(), salt, cost.params()?, memory.blocks()).map_err(|_| UNUSABLE)
 }
 
 /// The label, then, each after one zero byte, the server, the account's id
@@ -234,15 +253,35 @@ impl Record {
         self.cost().usable()
     }
 
+    /// Argon2id's memory for opening this record, reserved before a try is
+    /// counted (app/pin.rs): `NoMemory` if this device doesn't have it free,
+    /// and then nothing is counted or removed. Only for a `usable` record.
+    pub(crate) fn memory(&self) -> Result<Memory> {
+        self.usable()?;
+        self.cost().memory()
+    }
+
     /// The user key, if `pin` is the PIN the record was made with, for this
-    /// account. An error is a record that can't be opened with any PIN.
+    /// account. An error is a record that can't be opened with any PIN, or
+    /// `NoMemory`.
     pub fn open(&self, pin: &str, whom: &For) -> Result<Opened> {
+        self.open_in(pin, whom, self.memory()?)
+    }
+
+    /// `open`, in memory reserved before (`memory`), which is wiped and
+    /// freed when this is done.
+    pub(crate) fn open_in(&self, pin: &str, whom: &For, mut memory: Memory) -> Result<Opened> {
         self.usable()?;
         let salt = STANDARD
             .decode(&self.salt)
             .map_err(|_| Error::Damaged("a salt that isn't base64"))?;
         let wrapped = EncString::parse(&self.wrapped)?;
-        let key = wrapping_key(&*pin_key(pin, &salt, self.cost())?, LABEL, whom)?;
+        let key = wrapping_key(
+            &*pin_key_in(pin, &salt, self.cost(), &mut memory)?,
+            LABEL,
+            whom,
+        )?;
+        drop(memory);
         match wrapped.decrypt_key(&key) {
             Ok(user_key) => Ok(Opened::Key(user_key)),
             // The only refusal opening a type 2 string has is its MAC.
@@ -628,5 +667,104 @@ mod tests {
         let kept = Kept::new("2.a|b|c", record.to_json().as_bytes());
         let file = serde_json::to_string(&kept).unwrap();
         assert!(!file.contains(pin));
+    }
+
+    /// `pin_key` as it was before it reserved its memory (as of
+    /// passbundle-apps 129): argon2's own call.
+    fn as_it_was(pin: &str, salt: &[u8], cost: Cost) -> Result<[u8; 32]> {
+        use argon2::{Algorithm, Argon2, Version};
+        cost.usable()?;
+        let params = Params::new(
+            cost.memory_mib * 1024,
+            cost.iterations,
+            cost.parallelism,
+            Some(32),
+        )
+        .map_err(|_| UNUSABLE)?;
+        let mut out = Zeroizing::new([0u8; 32]);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(pin.as_bytes(), salt, &mut *out)
+            .map_err(|_| UNUSABLE)?;
+        Ok(*out)
+    }
+
+    #[test]
+    fn a_pins_key_is_the_same_as_before_for_any_pin_salt_and_settings() {
+        let long = "9".repeat(MAX_CHARACTERS);
+        let pins = [
+            "2580",
+            "0000",
+            "    ",
+            "p@ss word!",
+            "\u{e9}\u{e9}\u{e9}\u{e9}",
+            "e\u{301}e\u{301}",
+            long.as_str(),
+        ];
+        // The floor, and a little over it on each: up to 80 MiB, which is
+        // as far as a test here goes in good time.
+        let costs = [
+            Cost::FLOOR,
+            Cost {
+                memory_mib: 65,
+                ..Cost::FLOOR
+            },
+            Cost {
+                iterations: 4,
+                ..Cost::FLOOR
+            },
+            Cost {
+                parallelism: 16,
+                ..Cost::FLOOR
+            },
+            Cost {
+                memory_mib: 80,
+                iterations: 3,
+                parallelism: 5,
+            },
+        ];
+        let mut salt = [0u8; 16];
+        for (n, pin) in pins.iter().enumerate() {
+            let cost = costs[n % costs.len()];
+            rand::thread_rng().fill_bytes(&mut salt);
+            assert_eq!(
+                &pin_key(pin, &salt, cost).unwrap()[..],
+                &as_it_was(pin, &salt, cost).unwrap()[..],
+                "{pin:?}, {cost:?}"
+            );
+        }
+        // The vectors' salt with the last of the costs, which no vector has.
+        let w = &vectors()["wrap"];
+        let cost = costs[4];
+        assert_eq!(
+            &pin_key("2580", &bytes(&w["salt"]), cost).unwrap()[..],
+            &as_it_was("2580", &bytes(&w["salt"]), cost).unwrap()[..]
+        );
+    }
+
+    #[test]
+    fn without_the_memory_a_pin_says_so_before_its_used() {
+        let v = vectors();
+        let w = &v["wrap"];
+        let pin = w["pin"].as_str().unwrap();
+        let record = record_of(w["record"].as_str().unwrap());
+        let user_key = SymmetricKey::from_bytes(&bytes(&w["userKey"])).unwrap();
+        crate::local::memory::without(|| {
+            assert_eq!(record.memory().err(), Some(Error::NoMemory));
+            assert!(matches!(record.open(pin, &whom(w)), Err(Error::NoMemory)));
+            assert!(matches!(
+                record.open("not the pin", &whom(w)),
+                Err(Error::NoMemory)
+            ));
+            assert!(matches!(
+                Record::make(pin, &user_key, &whom(w)),
+                Err(Error::NoMemory)
+            ));
+            // A record this version doesn't open is said first: no memory
+            // is asked for it.
+            let weak = record_of(v["refused"]["weakRecord"].as_str().unwrap());
+            assert_eq!(weak.memory().err(), Some(UNUSABLE));
+            assert!(matches!(weak.open(pin, &whom(w)), Err(e) if e == UNUSABLE));
+        });
+        assert!(opens(&record, pin, &whom(w)).unwrap() == user_key);
     }
 }

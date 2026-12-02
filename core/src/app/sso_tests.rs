@@ -25,6 +25,8 @@ fn vectors() -> Value {
 enum TokenAnswer {
     /// The vectors' account, signed in.
     SignedIn,
+    /// The same, with its Argon2id settings and key.
+    SignedInArgon2id,
     /// Two-step login, with an authenticator app.
     TwoStep,
     /// A refusal, in the server's words.
@@ -107,6 +109,21 @@ fn token_answer(v: &Value, answer: TokenAnswer) -> (u16, Value) {
     let account = &v["account"];
     let pre = &account["pbkdf2"]["prelogin"];
     match answer {
+        TokenAnswer::SignedInArgon2id => {
+            let (status, mut answer) = token_answer(v, TokenAnswer::SignedIn);
+            let argon2id = &account["argon2id"];
+            let pre = &argon2id["prelogin"];
+            answer["Key"] = argon2id["protectedUserKey"].clone();
+            answer["UserDecryptionOptions"]["MasterPasswordUnlock"]["Kdf"] = json!({
+                "KdfType": 1,
+                "Iterations": pre["kdfIterations"],
+                "Memory": pre["kdfMemory"],
+                "Parallelism": pre["kdfParallelism"],
+            });
+            answer["UserDecryptionOptions"]["MasterPasswordUnlock"]["MasterKeyWrappedUserKey"] =
+                argon2id["protectedUserKey"].clone();
+            (status, answer)
+        }
         TokenAnswer::SignedIn => (
             200,
             json!({
@@ -458,5 +475,36 @@ fn a_canceled_wait_ends_the_sign_in() {
         Err(Error::Sso(crate::sso::CANCELED))
     );
     assert!(!app.signing_in());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Without the memory for an Argon2id account's master key, the master
+/// password step says so and waits, as after a wrong password, and nothing
+/// more is sent (DESIGN.md in the meta repo, "Argon2id's memory").
+#[test]
+fn without_the_memory_the_master_password_step_says_so_and_waits() {
+    let (url, heard) = stand_in(vec![TokenAnswer::SignedInArgon2id]);
+    let (mut app, dir) = app();
+    let (step, _) = sign_in_here(&mut app, &url, "the-code");
+    assert_eq!(
+        step,
+        Ok(Step::MasterPassword("ana.lopez@example.test".into()))
+    );
+    let asked = heard.lock().unwrap().paths.len();
+    let password = vectors()["account"]["password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for typed in [password.as_str(), "not it"] {
+        assert_eq!(
+            crate::local::memory::without(|| app.unlock_after_sso(typed)),
+            Err(Error::NoMemory)
+        );
+        assert!(app.signing_in());
+    }
+    assert_eq!(heard.lock().unwrap().paths.len(), asked);
+    assert!(app.store.settings().is_none());
+    assert_eq!(app.unlock_after_sso(&password), Ok(Step::Done));
+    assert_eq!(app.store.settings().unwrap().kdf_memory, Some(64));
     let _ = std::fs::remove_dir_all(dir);
 }

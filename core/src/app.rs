@@ -50,6 +50,8 @@ pub use sends::SavedSend;
 mod transfer;
 pub use transfer::{Destination, Exported, ImportRead, ImportSaved};
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod sso_tests;
 
 /// What `copy` copies for a Send's link, with the Send's id.
