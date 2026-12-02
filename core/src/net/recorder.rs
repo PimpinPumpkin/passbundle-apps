@@ -26,6 +26,10 @@
 //! - A lookup or connection that had begun is finished before `start`
 //!   returns.
 //!
+//! It also writes down the time each step was given (`Limit`): each lookup,
+//! connection, and send or read on one, with the limit nearest then, so a
+//! test can see that no step can wait forever.
+//!
 //! What it can't see: anything that isn't one of these clients. That's
 //! single sign-on's listener (sso.rs), programs the core starts, what the OS
 //! does itself (looking up whether a certificate was revoked, or its own
@@ -34,6 +38,7 @@
 
 use std::net::IpAddr;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -41,7 +46,7 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
 };
-use ureq::{Agent, Error, ProxyProtocol};
+use ureq::{Agent, Error, ProxyProtocol, Timeout};
 
 use super::{Client, Purpose, RootCerts};
 
@@ -81,9 +86,52 @@ pub struct Contact {
     pub port: u16,
     /// The proxy (`host:port`) it would go through, where the environment
     /// sets one. The proxy's own lookup and connection are contacts too,
-    /// once this one is let through. ureq is built without SOCKS, so a SOCKS
-    /// proxy isn't here: it doesn't use one.
+    /// once this one is let through. Never a SOCKS proxy: net.rs refuses a
+    /// request that would need one before it gets here.
     pub proxy: Option<String>,
+}
+
+/// Which of a request's limits was nearest as a step of it began (ureq's
+/// `Timeout`): the step's own, or the whole request's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// The whole request's, or, with no time left at all, none.
+    Whole,
+    Lookup,
+    Connect,
+    /// Sending the request, before its body.
+    Request,
+    /// Sending its body.
+    RequestBody,
+    /// Waiting for the answer to start.
+    Answer,
+    /// Reading the answer's body.
+    AnswerBody,
+}
+
+/// The time a client gave a step of a request (a lookup, a connection, or a
+/// send or read on one) as it began, and which limit that was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub wait: Wait,
+    /// What's left of it, or None when nothing limits the step.
+    pub left: Option<Duration>,
+}
+
+impl Limit {
+    fn of(timeout: NextTimeout) -> Limit {
+        let wait = match timeout.reason {
+            Timeout::Resolve => Wait::Lookup,
+            Timeout::Connect => Wait::Connect,
+            Timeout::SendRequest | Timeout::Await100 => Wait::Request,
+            Timeout::SendBody => Wait::RequestBody,
+            Timeout::RecvResponse => Wait::Answer,
+            Timeout::RecvBody => Wait::AnswerBody,
+            _ => Wait::Whole,
+        };
+        let left = (!timeout.after.is_not_happening()).then(|| *timeout.after);
+        Limit { wait, left }
+    }
 }
 
 struct State {
@@ -97,6 +145,7 @@ struct State {
     going: usize,
     going_before: usize,
     contacts: Vec<Contact>,
+    limits: Vec<Limit>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -105,6 +154,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     going: 0,
     going_before: 0,
     contacts: Vec::new(),
+    limits: Vec::new(),
 });
 static CHANGED: Condvar = Condvar::new();
 
@@ -133,6 +183,7 @@ impl Recorder {
         state.run += 1;
         state.going_before += std::mem::take(&mut state.going);
         state.contacts.clear();
+        state.limits.clear();
         drop(
             CHANGED
                 .wait_while(state, |state| state.going_before > 0)
@@ -150,6 +201,12 @@ impl Recorder {
     /// which the next one leaves out.
     pub fn take(&self) -> Vec<Contact> {
         std::mem::take(&mut state().contacts)
+    }
+
+    /// The limit each step had since it started or since the last call, in
+    /// order, which the next call leaves out.
+    pub fn take_limits(&self) -> Vec<Limit> {
+        std::mem::take(&mut state().limits)
     }
 }
 
@@ -192,6 +249,14 @@ fn let_through(contact: &Contact) -> Option<Going> {
     Some(Going { run: state.run })
 }
 
+/// Writes down a step's limit, if a recorder is on.
+fn note(timeout: NextTimeout) {
+    let mut state = state();
+    if state.mode.is_some() {
+        state.limits.push(Limit::of(timeout));
+    }
+}
+
 fn refused() -> Error {
     std::io::Error::new(std::io::ErrorKind::ConnectionRefused, REFUSED).into()
 }
@@ -226,6 +291,7 @@ impl Resolver for RecordedResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, Error> {
+        note(timeout);
         let (host, port) = place(uri);
         // An IP address is only read here, not looked up: its connection
         // is what's written down or refused.
@@ -262,6 +328,7 @@ impl Connector for RecordedConnector {
         details: &ConnectionDetails,
         chained: Option<()>,
     ) -> Result<Option<RecordedTransport>, Error> {
+        note(details.timeout);
         let (host, port) = place(details.uri);
         let contact = Contact {
             purpose: self.purpose,
@@ -326,12 +393,14 @@ impl Transport for RecordedTransport {
 
     // Checked after as well: a recorder may have started meanwhile.
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+        note(timeout);
         self.check()?;
         self.inner.transmit_output(amount, timeout)?;
         self.check()
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        note(timeout);
         self.check()?;
         let more = self.inner.await_input(timeout)?;
         self.check()?;
