@@ -53,7 +53,7 @@ pub(super) fn no_memory() -> bool {
     NO_MEMORY.get()
 }
 
-fn without_memory<T>(run: impl FnOnce() -> T) -> T {
+pub(super) fn without_memory<T>(run: impl FnOnce() -> T) -> T {
     NO_MEMORY.set(true);
     let result = run();
     NO_MEMORY.set(false);

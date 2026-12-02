@@ -135,8 +135,10 @@ impl App {
     ///    is removed (`PinTurnedOff`).
     /// 4. The device opens the seal; one that no longer opens removes the
     ///    PIN, and isn't a wrong try.
-    /// 5. The count is written one higher before Argon2id runs; if it can't
-    ///    be written, the try is refused.
+    /// 5. Argon2id's memory is reserved: without it, `NoMemory`, and the
+    ///    try isn't counted and the PIN stays. Then the count is written one
+    ///    higher before Argon2id runs; if it can't be written, the try is
+    ///    refused.
     /// 6. A right PIN opens the vault and writes the count back to zero. A
     ///    wrong one says how many tries are left (`WrongPin`), and the fifth
     ///    removes the PIN (`PinTurnedOff`).
@@ -180,7 +182,10 @@ impl App {
             pin::forget(&self.store);
             return Err(Error::NoPin);
         };
-        // 5.
+        // 5. The memory first, so a device without it never counts a try
+        // (DESIGN.md, "Argon2id's memory"); the count still goes before
+        // Argon2id.
+        let memory = record.memory()?;
         kept.wrong_tries += 1;
         kept.write(&self.store)?;
         // 6.
@@ -189,7 +194,7 @@ impl App {
             user_id: &sync.profile.id,
             account: &self.id,
         };
-        let key = match record.open(pin, &whom) {
+        let key = match record.open_in(pin, &whom, memory) {
             Ok(Opened::Key(key)) => key,
             Ok(Opened::WrongPin) if kept.wrong_tries >= MAX_WRONG_TRIES => {
                 pin::forget(&self.store);
