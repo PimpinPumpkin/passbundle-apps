@@ -12,6 +12,7 @@ use super::folders::{
     VAULT,
 };
 use super::{Body, Checked, FileError, NewMasterPassword, Opened, Saved, Unlocked, MAC};
+use crate::crypto::SymmetricKey;
 
 /// A vault that's open, kept on this device in `local/<id>/`: its keys, and
 /// the MAC of the file this process last opened or saved, which each save
@@ -22,10 +23,10 @@ pub struct Kept {
     pub(super) id: FolderId,
     pub(super) vault: Unlocked,
     pub(super) mac: [u8; MAC],
-    /// The MAC before the last save, when that save's file was put in place
-    /// but the disk didn't confirm it was kept: whichever of the two a power
-    /// cut leaves is this vault's own.
-    pub(super) unconfirmed: Option<[u8; MAC]>,
+    /// The MAC before the last save, and the user key it's under, when that
+    /// save's file was put in place but the disk didn't confirm it was kept:
+    /// whichever of the two a power cut leaves is this vault's own.
+    pub(super) unconfirmed: Option<([u8; MAC], SymmetricKey)>,
 }
 
 /// What another save put on the disk since this process opened or saved
@@ -118,8 +119,19 @@ impl Kept {
         // 4.
         let on_disk = Checked::read(folder.read(VAULT)?).map_err(KeepError::OnDisk)?;
         let mac = on_disk.mac();
-        if mac != self.mac && Some(mac) != self.unconfirmed {
-            return Err(self.compare(on_disk, mac));
+        let known = if mac == self.mac {
+            Some(self.vault.user_key())
+        } else {
+            self.unconfirmed
+                .as_ref()
+                .filter(|(before, _)| *before == mac)
+                .map(|(_, key)| key)
+        };
+        match known {
+            // The same MAC, and a header it's right for.
+            Some(key) if on_disk.is_made_with(key) => {}
+            Some(_) => return Err(KeepError::OnDisk(FileError::Changed)),
+            None => return Err(self.compare(on_disk, mac)),
         }
         drop(on_disk);
         // 5.
@@ -148,7 +160,9 @@ impl Kept {
         // 13. Whether or not the disk confirms it, `vault` is the new file
         // now, so the next save compares with it and counts on from it.
         let flushed = folder.flush(Some(VAULT));
-        self.unconfirmed = flushed.is_err().then_some(self.mac);
+        self.unconfirmed = flushed
+            .is_err()
+            .then(|| (self.mac, self.vault.user_key().clone()));
         self.vault = saved.vault;
         self.mac = new_mac;
         if flushed.is_err() {

@@ -33,6 +33,22 @@ pub(super) fn keys() -> &'static Unlocked {
     })
 }
 
+/// Another vault's keys, under another password.
+pub(super) fn other_keys() -> &'static Unlocked {
+    static KEYS: OnceLock<Unlocked> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        Unlocked::create(&NewMasterPassword::for_setting(NEW_PASSWORD).unwrap()).unwrap()
+    })
+}
+
+/// Another vault's file, whole: its own id and keys.
+fn another_vault() -> Vec<u8> {
+    let sandbox = Sandbox::new();
+    let local = Local::in_app_folder(&sandbox.app());
+    let kept = local.make(other_keys(), &body_n(0)).unwrap();
+    fs::read(sandbox.vault_dir(kept.id()).join("vault")).unwrap()
+}
+
 /// A body with these items, as text.
 pub(super) fn text_with(items: &[String]) -> String {
     let ciphers: Vec<String> = items
@@ -699,17 +715,30 @@ fn a_save_whose_operations_fail_one_at_a_time_never_loses_the_vault_and_saves_on
         };
         let run = operations(plan(), || ready_from(&template), |case| save(case, 5));
         for (at, (op, path)) in run.seen.iter().enumerate() {
-            for fault in [
-                Fault::Full,
-                Fault::ReadOnly,
-                Fault::Denied,
-                Fault::Broken,
-                Fault::Unsupported,
+            for (fault, done) in [
+                (Fault::Full, false),
+                (Fault::ReadOnly, false),
+                (Fault::Denied, false),
+                (Fault::Broken, false),
+                (Fault::Unsupported, false),
+                (Fault::Broken, true),
             ] {
-                let what = format!("{fault:?} at {op:?} #{at} on {}", path.display());
+                if done && run.failed.contains(&at) {
+                    continue;
+                }
+                let how = if done {
+                    "done, then said"
+                } else {
+                    "in place of"
+                };
+                let what = format!("{fault:?} {how} {op:?} #{at} on {}", path.display());
                 let mut case = ready_from(&template);
                 let mut failing = plan();
-                failing.fail = Some((at, fault));
+                if done {
+                    failing.fail_after = Some((at, fault));
+                } else {
+                    failing.fail = Some((at, fault));
+                }
                 let (answer, _) = layer::run(failing, || save(&mut case, 5));
                 let on_disk = {
                     let (_, body) =
@@ -717,9 +746,13 @@ fn a_save_whose_operations_fail_one_at_a_time_never_loses_the_vault_and_saves_on
                     body.text().to_owned()
                 };
                 match answer {
-                    // A link that fails falls back to a copy.
+                    // A link that fails falls back to a copy, and a rename
+                    // into place that says it failed but didn't is found.
                     Ok(()) => {
-                        assert_eq!(*op, Op::Link, "{what}");
+                        assert!(
+                            (*op == Op::Link && !done) || (*op == Op::Rename && done),
+                            "{what}"
+                        );
                         assert_eq!(on_disk, new, "{what}");
                     }
                     Err(KeepError::NotConfirmed) => {
@@ -777,6 +810,105 @@ fn a_save_the_disk_doesnt_confirm_is_the_next_saves_starting_point() {
             .saved(),
         7
     );
+
+    // Again, and then the file before it is back, as a power cut that undid
+    // the rename would leave it: still this vault's own.
+    let mut case = ready_from(&template);
+    let plan = Plan {
+        fail: Some((last, Fault::Broken)),
+        ..Plan::default()
+    };
+    let (answer, _) = layer::run(plan, || save(&mut case, 5));
+    assert!(matches!(answer, Err(KeepError::NotConfirmed)));
+    let dir = case.sandbox.vault_dir(&id);
+    fs::copy(dir.join("previous-1"), dir.join("vault")).unwrap();
+    save(&mut case, 6).unwrap();
+    vault_is(&case, "the file before it back", &text_n(6));
+}
+
+/// What's on the disk isn't the file this process last opened or saved,
+/// and isn't a newer save of the vault: an older one put back, one that
+/// isn't whole, one changed by something else, or another vault. Nothing
+/// is saved, and nothing changes.
+#[test]
+fn a_save_refuses_an_older_copy_a_damaged_one_or_another_vault_and_changes_nothing() {
+    let template = template(4);
+    let other_vault = another_vault();
+    type Change = Box<dyn Fn(&Path)>;
+    let changes: Vec<(&str, Change, fn(&KeepError) -> bool)> = vec![
+        (
+            "an older save put back",
+            Box::new(|dir: &Path| {
+                fs::copy(dir.join("previous-2"), dir.join("vault")).unwrap();
+            }),
+            |error| matches!(error, KeepError::Older),
+        ),
+        (
+            "cut short",
+            Box::new(|dir: &Path| {
+                let file = fs::read(dir.join("vault")).unwrap();
+                fs::write(dir.join("vault"), &file[..file.len() - 10]).unwrap();
+            }),
+            |error| matches!(error, KeepError::OnDisk(FileError::NotWhole)),
+        ),
+        (
+            "a byte changed",
+            Box::new(|dir: &Path| {
+                let mut file = fs::read(dir.join("vault")).unwrap();
+                let last = file.len() - 1;
+                file[last] ^= 1;
+                fs::write(dir.join("vault"), file).unwrap();
+            }),
+            |error| matches!(error, KeepError::OnDisk(FileError::Damaged)),
+        ),
+        (
+            "changed with its checksum put right",
+            Box::new(|dir: &Path| {
+                let file = fs::read(dir.join("vault")).unwrap();
+                fs::write(dir.join("vault"), with_header_changed(&file)).unwrap();
+            }),
+            |error| matches!(error, KeepError::OnDisk(FileError::Changed)),
+        ),
+        (
+            "another vault",
+            Box::new(move |dir: &Path| fs::write(dir.join("vault"), &other_vault).unwrap()),
+            |error| matches!(error, KeepError::NewPassword),
+        ),
+        (
+            "not there",
+            Box::new(|dir: &Path| fs::remove_file(dir.join("vault")).unwrap()),
+            |error| matches!(error, KeepError::Missing),
+        ),
+    ];
+    for (what, change, expected) in changes {
+        let mut case = ready_from(&template);
+        let dir = case.sandbox.vault_dir(case.id.as_ref().unwrap());
+        change(&dir);
+        let before = snapshot(&dir);
+        let answer = save(&mut case, 5);
+        assert!(answer.as_ref().is_err_and(expected), "{what}: {answer:?}");
+        // The lock's file is the only thing a refused save may have made.
+        assert_eq!(snapshot(&dir), before, "{what}");
+    }
+}
+
+/// A vault's file with one letter of its `vaultId` changed and its
+/// checksum put right, so only the header's MAC can tell.
+fn with_header_changed(file: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let length = u32::from_be_bytes(file[12..16].try_into().unwrap()) as usize;
+    let signed = 16 + length;
+    let mut changed = file.to_vec();
+    let at = changed[16..signed]
+        .windows(9)
+        .position(|w| w == b"vaultId\":")
+        .unwrap()
+        + 16
+        + 10;
+    changed[at] = if changed[at] == b'a' { b'b' } else { b'a' };
+    let checksum = Sha256::digest(&changed[..signed]);
+    changed[signed..signed + 32].copy_from_slice(&checksum);
+    changed
 }
 
 /// The brief's failures by name: a full disk, a read-only one, permission
@@ -825,7 +957,8 @@ fn a_full_disk_a_read_only_one_a_refusal_a_failed_flush_and_a_held_lock_each_sav
     );
     let start = Instant::now();
     assert!(matches!(waiting.save(&body_n(5)), Err(KeepError::Busy)));
-    assert!(start.elapsed() >= Duration::from_millis(200));
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(200) && waited < Duration::from_secs(2));
     drop(lock);
     waiting.save(&body_n(5)).unwrap();
 }
@@ -951,6 +1084,32 @@ fn a_read_back_that_isnt_what_was_written_fails_the_save_and_leaves_the_old_vaul
             fs::write(path, other).unwrap();
         }),
     ];
+    // The same save again, with other IVs: it opens to the same body, so
+    // only comparing every byte tells.
+    let again = {
+        let case = ready_from(&template);
+        let saved = case
+            .kept
+            .as_ref()
+            .unwrap()
+            .vault()
+            .save(&body_n(5))
+            .unwrap();
+        let mut bytes = Vec::new();
+        saved.file.write_to(&mut bytes).unwrap();
+        bytes
+    };
+    let mut case = ready_from(&template);
+    let plan = Plan {
+        tamper: Some((
+            at,
+            Box::new(move |path: &Path| fs::write(path, &again).unwrap()),
+        )),
+        ..Plan::default()
+    };
+    let (answer, _) = layer::run(plan, || save(&mut case, 5));
+    assert!(matches!(answer, Err(KeepError::ReadBack)), "{answer:?}");
+    vault_is(&case, "the same save again", &text_n(4));
     for (what, change) in changes {
         let mut case = ready_from(&template);
         let plan = Plan {
@@ -965,8 +1124,7 @@ fn a_read_back_that_isnt_what_was_written_fails_the_save_and_leaves_the_old_vaul
         vault_is(&case, what, &text_n(4));
     }
     // Another vault altogether, whole and under other keys.
-    let other = self::template(4);
-    let other_vault = fs::read(other.sandbox.vault_dir(&other.id).join("vault")).unwrap();
+    let other_vault = another_vault();
     let mut case = ready_from(&template);
     let plan = Plan {
         tamper: Some((

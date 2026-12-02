@@ -96,6 +96,8 @@ impl Fault {
 pub(crate) struct Plan {
     pub(crate) stop: Option<(usize, When)>,
     pub(crate) fail: Option<(usize, Fault)>,
+    /// The nth operation is done, then says it failed.
+    pub(crate) fail_after: Option<(usize, Fault)>,
     /// Every operation of this kind fails this way until then.
     pub(crate) fail_until: Option<(Op, Fault, Instant)>,
     /// Run on an operation's path just before it, the nth.
@@ -236,6 +238,11 @@ pub(super) fn after(done: impl FnOnce() -> Done) -> io::Result<()> {
         if state.plan.stop == Some((state.current, When::After)) {
             state.run.stopped = true;
             return Err(stopped());
+        }
+        if let Some((when, fault)) = state.plan.fail_after {
+            if when == state.current {
+                return Err(fault.error());
+            }
         }
         Ok(())
     })

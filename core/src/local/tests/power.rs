@@ -274,6 +274,7 @@ fn every_power_cut(
     ready: impl Fn() -> Ready,
     act: impl Fn(&mut Ready) -> std::result::Result<(), KeepError>,
     restart: impl Fn(&Ready, &str),
+    finished: impl Fn(&Ready, &str),
 ) -> usize {
     let mut case = ready();
     let root = case.sandbox.root().to_owned();
@@ -309,10 +310,12 @@ fn every_power_cut(
                 id: case.id.clone(),
                 kept: None,
             };
-            restart(
-                &start,
-                &format!("a power cut after {cut} of {} operations", done.len()),
-            );
+            let what = format!("a power cut after {cut} of {} operations", done.len());
+            // Once the run has said it's done, a power cut can't undo it.
+            if cut == done.len() {
+                finished(&start, &what);
+            }
+            restart(&start, &what);
         }
     }
     tried.len()
@@ -358,6 +361,7 @@ fn a_later_save_cut_off_by_a_power_cut_anywhere_leaves_one_whole_vault() {
             || ready_from(&template),
             |case| case.kept.as_mut().unwrap().save(&body_n(5)),
             |case, what| after_a_save(case, what, &old, &new),
+            |case, what| after_a_save(case, what, &new, &new),
         );
         println!("a later save, a power cut: {disks} disks");
     }
@@ -375,6 +379,13 @@ fn making_a_vault_cut_off_by_a_power_cut_anywhere_never_leaves_something_that_lo
             Ok(())
         },
         |case, what| after_making(case, what, &made),
+        |case, what| {
+            let found = case.local.list().unwrap();
+            assert!(
+                matches!(found.as_slice(), [super::super::Found::Vault(_)]),
+                "{what}"
+            );
+        },
     );
     println!("making a vault, a power cut: {disks} disks");
 }
@@ -394,6 +405,11 @@ fn a_new_master_password_cut_off_by_a_power_cut_anywhere_leaves_the_old_or_the_n
                 .map(|_| ())
         },
         |case, what| after_a_new_password(case, what, &new, &new_text),
+        |case, what| {
+            let id = case.id.as_ref().unwrap();
+            let (_, body) = open_kept(&case.local, id, new.user_key());
+            assert_eq!(body.text(), new_text, "{what}");
+        },
     );
     println!("a new master password, a power cut: {disks} disks");
 }
@@ -425,6 +441,14 @@ fn choosing_a_previous_copy_cut_off_by_a_power_cut_anywhere_keeps_the_damaged_fi
                     .map(|_| ())
             },
             |case, what| after_choosing(case, what, &damaged),
+            |case, what| {
+                let dir = case.sandbox.vault_dir(case.id.as_ref().unwrap());
+                assert_eq!(
+                    fs::read(dir.join("vault")).unwrap(),
+                    fs::read(dir.join("previous-1")).unwrap(),
+                    "{what}"
+                );
+            },
         );
         println!("choosing a previous copy, a power cut: {disks} disks");
     }

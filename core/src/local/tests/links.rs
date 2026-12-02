@@ -190,6 +190,34 @@ mod unix {
         }
     }
 
+    #[test]
+    fn a_pipe_at_any_of_a_vaults_names_is_refused_without_waiting_for_it() {
+        let template = template(4);
+        for name in FILES {
+            let mut case = ready_from(&template);
+            let id = case.id.clone().unwrap();
+            let dir = case.sandbox.vault_dir(&id);
+            let _ = fs::remove_file(dir.join(name));
+            let made = std::process::Command::new("mkfifo")
+                .arg(dir.join(name))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let saved = case.kept.as_mut().unwrap().save(&body_n(5));
+            assert!(
+                matches!(saved, Err(KeepError::NotOurs)),
+                "{name}: {saved:?}"
+            );
+            if name == "vault" {
+                assert!(matches!(case.local.open(&id), Err(KeepError::NotOurs)));
+            }
+            assert!(
+                matches!(case.local.delete(&id), Err(KeepError::NotOurs)),
+                "{name}"
+            );
+        }
+    }
+
     /// A partial file that's a second name for a file outside: a save
     /// deletes the name, which is the vault's folder's, and the file
     /// outside is as it was.
