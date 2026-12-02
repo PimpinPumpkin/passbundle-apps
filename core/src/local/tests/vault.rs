@@ -899,7 +899,7 @@ fn an_item_that_cant_be_read_or_names_an_organization_is_damaged_and_the_rest_op
     assert_eq!(opened.items.len(), 1);
     // Premium's features (choice 9), and no RSA key or organization.
     assert!(opened.premium);
-    assert!(opened.public_key_der().is_empty() && !opened.in_an_organization());
+    assert!(opened.public_key_der().is_none() && !opened.in_an_organization());
 }
 
 /// Step 13 of a run's save: the folder's flush after the rename into

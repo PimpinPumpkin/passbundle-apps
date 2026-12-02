@@ -224,7 +224,7 @@ fn an_organizations_items_open_with_its_key() {
                 "name": "Contoso",
                 "billingEmail": email,
                 "collectionName": org_key.encrypt_str("IT").to_string(),
-                "key": encrypt_for(&vault.public_key_der(), &org_key.to_bytes()).unwrap().to_string(),
+                "key": encrypt_for(&vault.public_key_der().unwrap(), &org_key.to_bytes()).unwrap().to_string(),
                 "keys": {
                     "publicKey": STANDARD.encode(org_private.public_key_der()),
                     "encryptedPrivateKey": org_key.encrypt(&org_private.to_pkcs8_der()).to_string(),
@@ -1997,7 +1997,7 @@ fn new_organization(server: &Server, session: &mut Session, email: &str) -> (Str
                 "name": "Contoso",
                 "billingEmail": email,
                 "collectionName": org_key.encrypt_str("IT").to_string(),
-                "key": encrypt_for(&vault.public_key_der(), &org_key.to_bytes()).unwrap().to_string(),
+                "key": encrypt_for(&vault.public_key_der().unwrap(), &org_key.to_bytes()).unwrap().to_string(),
                 "keys": {
                     "publicKey": STANDARD.encode(org_private.public_key_der()),
                     "encryptedPrivateKey": org_key.encrypt(&org_private.to_pkcs8_der()).to_string(),

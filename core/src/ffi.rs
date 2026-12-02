@@ -12,6 +12,13 @@
 //! "" is the account being signed in to; an id that isn't here sees an app
 //! with nothing in it (`App::nobody`). DESIGN.md in the meta repo, "Several
 //! accounts in the apps".
+//!
+//! A local vault's id (local/, DESIGN.md in the meta repo, "A local vault in
+//! the core (piece 4)", "The bridge") is taken by every call about a vault
+//! (`with_vault`, which hands the call a `Target`), and refused by an
+//! account's (`with_app`), never falling through to `App::nobody`. Its life
+//! has calls of its own (`pb_local_*`), which take its master password as
+//! bytes and a length, never as text.
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -29,6 +36,7 @@ use crate::autolock::{self, Preferences};
 use crate::error::Error;
 use crate::expiration;
 use crate::generator;
+use crate::local::{LocalError, LocalVault};
 use crate::secrets::{MemorySecretStore, OsSecretStore, SecretStore};
 use crate::store::Store;
 use crate::templates;
@@ -121,14 +129,48 @@ fn on_accounts(
     value
 }
 
+/// Why an account's call refuses a local vault's id (`on_account`).
+#[derive(Clone, Copy)]
+enum NotLocal {
+    /// It needs an account: a server, a session, or the account's keys.
+    Account,
+    /// It takes the master password as text; a local vault's own calls
+    /// take it as bytes and a length (`pb_local_*`).
+    PasswordAsText,
+    /// A later piece brings it to local vaults.
+    NotYet,
+}
+
+impl NotLocal {
+    fn words(self) -> &'static str {
+        match self {
+            NotLocal::Account => "A vault on this device doesn't do that: it has no account.",
+            NotLocal::PasswordAsText => {
+                "A vault on this device takes its master password through its own calls, as bytes."
+            }
+            NotLocal::NotYet => "PassBundle can't do that with a vault on this device yet.",
+        }
+    }
+
+    /// The refusal: nothing was done, and nothing was sent.
+    fn refused(self) -> Value {
+        json!({ "ok": false, "error": self.words(), "local": true })
+    }
+}
+
 /// One account's app: the one named, or for "" the one being signed in
 /// to. An account that isn't here sees an app for no account, with nothing
-/// in it, that keeps nothing.
+/// in it, that keeps nothing. A local vault's id is refused (`why`), and the
+/// call isn't made.
 fn on_account(
     accounts: &mut Accounts,
     account: &str,
+    why: NotLocal,
     call: impl FnOnce(&mut App) -> Value,
 ) -> Value {
+    if accounts.is_local(account) {
+        return why.refused();
+    }
     match accounts.app(account) {
         Some(app) => call(app),
         None => call(&mut App::nobody()),
@@ -137,16 +179,165 @@ fn on_account(
 
 /// Runs a call on one account's app (`on_account`).
 fn with_app(account: &str, call: impl FnOnce(&mut App) -> Value) -> *mut c_char {
-    with_accounts(|accounts| on_account(accounts, account, call))
+    with_app_or(account, NotLocal::Account, call)
+}
+
+/// `with_app`, refusing a local vault's id with `why`.
+fn with_app_or(account: &str, why: NotLocal, call: impl FnOnce(&mut App) -> Value) -> *mut c_char {
+    with_accounts(|accounts| on_account(accounts, account, why, call))
 }
 
 fn app_value(account: &str, call: impl FnOnce(&mut App) -> Value) -> Value {
-    accounts_value(|accounts| on_account(accounts, account, call))
+    app_value_or(account, NotLocal::Account, call)
+}
+
+fn app_value_or(account: &str, why: NotLocal, call: impl FnOnce(&mut App) -> Value) -> Value {
+    accounts_value(|accounts| on_account(accounts, account, why, call))
 }
 
 /// `with_app`, on a thread of the core's own (`with_accounts_waiting`).
 fn with_app_waiting(account: &str, call: impl FnOnce(&mut App) -> Value + Send) -> *mut c_char {
-    with_accounts_waiting(|accounts| on_account(accounts, account, call))
+    with_app_waiting_or(account, NotLocal::Account, call)
+}
+
+fn with_app_waiting_or(
+    account: &str,
+    why: NotLocal,
+    call: impl FnOnce(&mut App) -> Value + Send,
+) -> *mut c_char {
+    with_accounts_waiting(|accounts| on_account(accounts, account, why, call))
+}
+
+/// Whether `id` is a local vault's here.
+fn is_local(id: &str) -> bool {
+    accounts_value(|accounts| json!(accounts.is_local(id))) == json!(true)
+}
+
+/// What a call about a vault is made on: an account's app, or a local
+/// vault (DESIGN.md in the meta repo, "A local vault in the core (piece
+/// 4)", "The bridge").
+enum Target<'a> {
+    Account(&'a mut App),
+    Local(&'a mut LocalVault),
+}
+
+impl Target<'_> {
+    /// Its items and folders, while it's unlocked.
+    fn vault(&self) -> Option<&Vault> {
+        match self {
+            Target::Account(app) => app.vault(),
+            Target::Local(vault) => vault.vault(),
+        }
+    }
+
+    /// Whether an item's secrets may leave the core now.
+    fn may_use(&self, item: &Item) -> bool {
+        match self {
+            Target::Account(app) => app.may_use(item),
+            Target::Local(vault) => vault.may_use(item),
+        }
+    }
+
+    /// Which giving of the master password is current.
+    fn grant(&self) -> u64 {
+        match self {
+            Target::Account(app) => app.grant(),
+            Target::Local(vault) => vault.grant(),
+        }
+    }
+
+    /// An attachment that's on its way or to be deleted on the server: a
+    /// local vault has none (attachments are piece 12).
+    fn hides_attachment(&self, attachment_id: &str) -> bool {
+        match self {
+            Target::Account(app) => app.hides_attachment(attachment_id),
+            Target::Local(_) => false,
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, Target::Local(_))
+    }
+}
+
+/// A vault's call: an account's app (as `on_account`, with `App::nobody`
+/// for an id that isn't here), or a local vault.
+fn on_vault(accounts: &mut Accounts, id: &str, call: impl FnOnce(Target) -> Value) -> Value {
+    if let Some(vault) = accounts.local(id) {
+        return call(Target::Local(vault));
+    }
+    match accounts.app(id) {
+        Some(app) => call(Target::Account(app)),
+        None => call(Target::Account(&mut App::nobody())),
+    }
+}
+
+/// Runs a call about a vault (`on_vault`).
+fn with_vault(id: &str, call: impl FnOnce(Target) -> Value) -> *mut c_char {
+    with_accounts(|accounts| on_vault(accounts, id, call))
+}
+
+fn vault_value(id: &str, call: impl FnOnce(Target) -> Value) -> Value {
+    accounts_value(|accounts| on_vault(accounts, id, call))
+}
+
+/// `with_vault`, on a thread of the core's own (`with_accounts_waiting`).
+fn with_vault_waiting(id: &str, call: impl FnOnce(Target) -> Value + Send) -> *mut c_char {
+    with_accounts_waiting(|accounts| on_vault(accounts, id, call))
+}
+
+/// What the screens are told when something wasn't done to a local vault:
+/// its words, with `local: true`, and what they need to say more: wrong
+/// tries in a row (`tries`, and `unknownCharacter`), a vault locked by a new
+/// master password elsewhere (`locked`), an item or folder another window
+/// changed (`changed`), a save the disk didn't confirm (`notConfirmed`), and
+/// a file that isn't whole (`notWhole`, with `previous` when an earlier copy
+/// can be opened instead).
+fn local_failed(error: LocalError) -> Value {
+    let mut answer = json!({ "ok": false, "error": error.to_string(), "local": true });
+    match error {
+        LocalError::WrongPassword {
+            unknown_character,
+            tries,
+        } => {
+            answer["tries"] = json!(tries);
+            answer["unknownCharacter"] = json!(unknown_character);
+        }
+        LocalError::Locked | LocalError::NewPassword => answer["locked"] = json!(true),
+        LocalError::Changed { id, folder } => {
+            answer["changed"] = json!({ "id": id, "folder": folder });
+        }
+        LocalError::NotConfirmed { new_password } => {
+            answer["notConfirmed"] = json!(true);
+            answer["newPassword"] = json!(new_password);
+        }
+        LocalError::NotWhole { previous, .. } => {
+            answer["notWhole"] = json!(true);
+            answer["previous"] = json!(previous.is_some());
+        }
+        _ => {}
+    }
+    answer
+}
+
+fn local_done(result: Result<(), LocalError>) -> Value {
+    match result {
+        Ok(()) => json!({ "ok": true }),
+        Err(e) => local_failed(e),
+    }
+}
+
+/// A password given as bytes and a length, wiped when it's dropped: never
+/// cut at a zero byte or changed where it isn't UTF-8 (`text` would do
+/// both). Null, or a length of 0, is nothing.
+///
+/// # Safety
+/// `bytes` is null, or points to `len` readable bytes, for the call.
+unsafe fn password_bytes(bytes: *const u8, len: usize) -> Zeroizing<Vec<u8>> {
+    if bytes.is_null() || len == 0 {
+        return Zeroizing::new(Vec::new());
+    }
+    Zeroizing::new(std::slice::from_raw_parts(bytes, len).to_vec())
 }
 
 /// An attachment: the account's app says where its file is (checking the
@@ -164,7 +355,8 @@ fn attachment_then(
         scope
             .spawn(|| {
                 let mut to_fetch = None;
-                let asked = app_value(account, |app| {
+                // A local vault's attachments are piece 12's.
+                let asked = app_value_or(account, NotLocal::NotYet, |app| {
                     match app.attachment_to_fetch(id, attachment_id) {
                         Ok(file) => {
                             to_fetch = Some(file);
@@ -609,6 +801,9 @@ pub extern "C" fn pb_accounts() -> *mut c_char {
 pub unsafe extern "C" fn pb_switch(account: *const c_char) -> *mut c_char {
     let account = text(account);
     with_accounts(|accounts| match accounts.switch(&account) {
+        // The account menu shows local vaults with piece 7 (`switch` finds
+        // no account by a local vault's id, and changes nothing).
+        Err(_) if accounts.is_local(&account) => NotLocal::NotYet.refused(),
         Ok(()) => opened(accounts),
         Err(e) => failed(e),
     })
@@ -630,6 +825,9 @@ pub unsafe extern "C" fn pb_set_account_label(
     let label: Value = serde_json::from_str(&text(label)).unwrap_or(Value::Null);
     let (name, tone) = (label["name"].as_str(), label["tone"].as_str());
     with_accounts(|accounts| match accounts.set_label(&account, name, tone) {
+        // A local vault's name and color are local.json's, with piece 7
+        // (`set_label` finds no account by its id, and changes nothing).
+        Err(_) if accounts.is_local(&account) => NotLocal::NotYet.refused(),
         Ok(()) => opened(accounts),
         Err(e) => failed(e),
     })
@@ -715,7 +913,7 @@ fn method() -> &'static str {
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_status(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting(&account, |app| {
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
         let status = biometric_status_here(app.biometric_status());
         json!({ "status": status, "method": method() })
     })
@@ -767,9 +965,11 @@ pub extern "C" fn pb_start_agent() -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_enroll(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting(&account, |app| match app.enroll_biometric() {
-        Ok(on) => json!({ "ok": true, "on": on }),
-        Err(e) => failed(e),
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
+        match app.enroll_biometric() {
+            Ok(on) => json!({ "ok": true, "on": on }),
+            Err(e) => failed(e),
+        }
     })
 }
 
@@ -780,9 +980,11 @@ pub unsafe extern "C" fn pb_biometric_enroll(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_unlock(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting(&account, |app| match app.unlock_with_biometric() {
-        Ok(unlocked) => json!({ "ok": true, "unlocked": unlocked }),
-        Err(e) => failed(e),
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
+        match app.unlock_with_biometric() {
+            Ok(unlocked) => json!({ "ok": true, "unlocked": unlocked }),
+            Err(e) => failed(e),
+        }
     })
 }
 
@@ -793,7 +995,9 @@ pub unsafe extern "C" fn pb_biometric_unlock(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_remove(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting(&account, |app| done(app.remove_biometric()))
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
+        done(app.remove_biometric())
+    })
 }
 
 /// Whether this account can unlock with a PIN on this device (DESIGN.md in
@@ -809,7 +1013,7 @@ pub unsafe extern "C" fn pb_biometric_remove(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_pin_status(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| pin_status(app))
+    with_app_or(&account, NotLocal::NotYet, |app| pin_status(app))
 }
 
 fn pin_status(app: &App) -> Value {
@@ -837,7 +1041,9 @@ pub unsafe extern "C" fn pb_pin_set(
     let account = text(account);
     let master_password = Zeroizing::new(text(master_password));
     let pin = Zeroizing::new(text(pin));
-    with_app(&account, |app| done(app.set_pin(&master_password, &pin)))
+    with_app_or(&account, NotLocal::NotYet, |app| {
+        done(app.set_pin(&master_password, &pin))
+    })
 }
 
 /// Unlocks the account with its PIN. `{ok}`, or the words to show, with
@@ -851,12 +1057,14 @@ pub unsafe extern "C" fn pb_pin_set(
 pub unsafe extern "C" fn pb_pin_unlock(account: *const c_char, pin: *const c_char) -> *mut c_char {
     let account = text(account);
     let pin = Zeroizing::new(text(pin));
-    with_app(&account, |app| match app.unlock_with_pin(&pin) {
-        Ok(()) => json!({ "ok": true }),
-        Err(e) => {
-            let mut answer = failed(e);
-            answer["pinOn"] = json!(app.pin_status() == crate::app::PinStatus::On);
-            answer
+    with_app_or(&account, NotLocal::NotYet, |app| {
+        match app.unlock_with_pin(&pin) {
+            Ok(()) => json!({ "ok": true }),
+            Err(e) => {
+                let mut answer = failed(e);
+                answer["pinOn"] = json!(app.pin_status() == crate::app::PinStatus::On);
+                answer
+            }
         }
     })
 }
@@ -868,7 +1076,7 @@ pub unsafe extern "C" fn pb_pin_unlock(account: *const c_char, pin: *const c_cha
 #[no_mangle]
 pub unsafe extern "C" fn pb_pin_remove(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
+    with_app_or(&account, NotLocal::NotYet, |app| {
         app.remove_pin();
         pin_status(app)
     })
@@ -986,7 +1194,21 @@ pub extern "C" fn pb_servers() -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn pb_state(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_accounts(|accounts| state_of(accounts.state(&account)))
+    with_accounts(|accounts| match accounts.local(&account) {
+        Some(vault) => local_state(vault),
+        None => state_of(accounts.state(&account)),
+    })
+}
+
+/// A local vault's state, as `pb_state` says an account's: locked or
+/// unlocked, with no server or email, and `local: true`.
+fn local_state(vault: &LocalVault) -> Value {
+    json!({
+        "state": if vault.is_unlocked() { "unlocked" } else { "locked" },
+        "server": null,
+        "email": null,
+        "local": true,
+    })
 }
 
 /// Where signing in got to (`step`), and on its way the account signed in
@@ -1439,7 +1661,7 @@ pub extern "C" fn pb_handed_over_link() -> *mut c_char {
 pub unsafe extern "C" fn pb_unlock(account: *const c_char, password: *const c_char) -> *mut c_char {
     let account = text(account);
     let password = Zeroizing::new(text(password));
-    with_app(&account, |app| {
+    with_app_or(&account, NotLocal::PasswordAsText, |app| {
         let started = Instant::now();
         match app.unlock(&password) {
             Ok(()) => json!({ "ok": true, "ms": started.elapsed().as_millis() as u64 }),
@@ -1620,7 +1842,8 @@ pub unsafe extern "C" fn pb_sync_settings(account: *const c_char) -> *mut c_char
     with_app_waiting(&account, |app| done(app.sync_settings()))
 }
 
-/// Locks one account; the others stay as they are. Answers its state.
+/// Locks one account, or a local vault; the others stay as they are.
+/// Answers its state (`pb_state`).
 ///
 /// # Safety
 /// `account` is null or a NUL-terminated UTF-8 string, valid for the call.
@@ -1629,7 +1852,10 @@ pub unsafe extern "C" fn pb_lock(account: *const c_char) -> *mut c_char {
     let account = text(account);
     with_accounts(|accounts| {
         accounts.lock(&account);
-        state_of(accounts.state(&account))
+        match accounts.local(&account) {
+            Some(vault) => local_state(vault),
+            None => state_of(accounts.state(&account)),
+        }
     })
 }
 
@@ -2146,7 +2372,7 @@ pub(crate) fn already_saved(kind: &str, number: &str, street: &str, postal_code:
 pub(crate) fn confirm_master_password(account: &str, id: &str, password: &str) -> Value {
     accounts_value(|accounts| {
         lock_if_due(accounts);
-        on_account(accounts, account, |app| {
+        on_account(accounts, account, NotLocal::PasswordAsText, |app| {
             done(app.confirm_master_password(id, password))
         })
     })
@@ -2163,7 +2389,9 @@ pub(crate) fn unlock_with_master_password(account: &str, password: &str) -> Valu
         if account.is_empty() {
             return failed(Error::SignedOut);
         }
-        on_account(accounts, account, |app| done(app.unlock(password)))
+        on_account(accounts, account, NotLocal::PasswordAsText, |app| {
+            done(app.unlock(password))
+        })
     })
 }
 
@@ -2195,6 +2423,10 @@ fn for_biometric(
         return Err("PassBundle is busy; try again.".into());
     };
     let accounts = guard.as_mut().ok_or_else(|| Error::SignedOut.to_string())?;
+    // A local vault's biometrics are piece 8's.
+    if accounts.is_local(account) {
+        return Err(NotLocal::NotYet.words().into());
+    }
     let app = (!account.is_empty())
         .then(|| accounts.app(account))
         .flatten()
@@ -2242,7 +2474,10 @@ pub(crate) fn unlock_with_key_for_biometric(account: &str, key: &[u8]) -> Result
 #[no_mangle]
 pub unsafe extern "C" fn pb_preferences(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| json!(app.preferences()))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => json!(app.preferences()),
+        Target::Local(vault) => json!(vault.preferences()),
+    })
 }
 
 /// The organizations' "Vault lock" policy (docs/core.md, "Locking by
@@ -2256,7 +2491,11 @@ pub unsafe extern "C" fn pb_preferences(account: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn pb_lock_policy(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| json!(app.lock_policy()))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => json!(app.lock_policy()),
+        // No organization's policy reaches a local vault.
+        Target::Local(_) => json!(crate::lock_policy::LockPolicy::default()),
+    })
 }
 
 /// # Safety
@@ -2268,9 +2507,10 @@ pub unsafe extern "C" fn pb_set_preferences(
 ) -> *mut c_char {
     let account = text(account);
     let preferences = serde_json::from_str::<Preferences>(&text(preferences));
-    with_app(&account, |app| match preferences {
-        Ok(preferences) => done(app.set_preferences(preferences)),
-        Err(_) => failed(Error::Damaged("those choices")),
+    with_vault(&account, |target| match (target, preferences) {
+        (Target::Account(app), Ok(preferences)) => done(app.set_preferences(preferences)),
+        (Target::Local(vault), Ok(preferences)) => local_done(vault.set_preferences(preferences)),
+        (_, Err(_)) => failed(Error::Damaged("those choices")),
     })
 }
 
@@ -2289,9 +2529,11 @@ pub unsafe extern "C" fn pb_used(account: *const c_char) -> *mut c_char {
     .unwrap_or_else(|| out(json!({ "ok": true })))
 }
 
-/// Whether any account is unlocked now.
+/// Whether any account, or local vault, is unlocked now: the app keeps
+/// asking `pb_tick` while one is.
 fn any_unlocked(accounts: &Accounts) -> bool {
     accounts.summaries().iter().any(|a| a.unlocked)
+        || accounts.locals().iter().any(LocalVault::is_unlocked)
 }
 
 /// Locks each account whose time is up, by its own choices and policy
@@ -2352,6 +2594,11 @@ pub extern "C" fn pb_sleeping() -> *mut c_char {
 pub unsafe extern "C" fn pb_sign_out(account: *const c_char) -> *mut c_char {
     let account = text(account);
     with_accounts_waiting(|accounts| {
+        // A local vault is never signed out of: "Delete this vault" takes
+        // its place (`pb_local_delete`).
+        if accounts.is_local(&account) {
+            return NotLocal::Account.refused();
+        }
         accounts.sign_out(&account);
         opened(accounts)
     })
@@ -2370,7 +2617,7 @@ pub unsafe extern "C" fn pb_sign_out(account: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn pb_places(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
+    with_vault(&account, |app| {
         let Some(vault) = app.vault() else {
             return json!({ "folders": [], "organizations": [] });
         };
@@ -2416,18 +2663,24 @@ pub unsafe extern "C" fn pb_places(account: *const c_char) -> *mut c_char {
                 })
             })
             .collect();
-        json!({ "folders": folders, "organizations": organizations, "newItems": new_items(app) })
+        json!({ "folders": folders, "organizations": organizations, "newItems": new_items(&app) })
     })
 }
 
-/// Where a new item may go (`App::new_item_places`), for the editor's
-/// Folder picker: `{personal, keepsItemsOut, start}`. Personal and the
+/// Where a new item may go (`App::new_item_places`; a local vault's own
+/// folders), for the editor's Folder picker: `{personal, keepsItemsOut,
+/// start}`. Personal and the
 /// person's own folders take new items unless an organization keeps items
 /// out of Personal (`personal` false, the organization in `keepsItemsOut`,
 /// by name); then only the shared folders with `canCreate`, starting in
 /// `start` (`{organizationId, collectionId}`), and with no such folder
 /// (`start` null), nowhere: the editor isn't opened.
-fn new_items(app: &App) -> Value {
+fn new_items(target: &Target) -> Value {
+    let Target::Account(app) = target else {
+        // A local vault's own folders, or none: no organization keeps an
+        // item out of it.
+        return json!({ "personal": true, "keepsItemsOut": null, "start": null });
+    };
     let places = app.new_item_places();
     json!({
         "personal": places.personal(),
@@ -2450,7 +2703,7 @@ fn new_items(app: &App) -> Value {
 #[no_mangle]
 pub unsafe extern "C" fn pb_templates(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| match app.vault() {
+    with_vault(&account, |app| match app.vault() {
         Some(vault) => json!(templates::groups(vault, |item| app.may_use(item))),
         None => json!([{ "name": "Built-in", "templates": templates::built_in() }]),
     })
@@ -2471,7 +2724,7 @@ pub unsafe extern "C" fn pb_template_from_item(
 ) -> *mut c_char {
     let account = text(account);
     let id = text(id);
-    with_app(&account, |app| {
+    with_vault(&account, |app| {
         let Some(item) = app.vault().and_then(|v| v.item(&id)) else {
             return Value::Null;
         };
@@ -2491,7 +2744,7 @@ pub unsafe extern "C" fn pb_template_from_item(
 #[no_mangle]
 pub unsafe extern "C" fn pb_restricted_kinds(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| match app.vault() {
+    with_vault(&account, |app| match app.vault() {
         Some(vault) => vault
             .restricted
             .removed()
@@ -2508,7 +2761,7 @@ pub unsafe extern "C" fn pb_restricted_kinds(account: *const c_char) -> *mut c_c
 pub unsafe extern "C" fn pb_list(account: *const c_char, query: *const c_char) -> *mut c_char {
     let account = text(account);
     let query = text(query);
-    with_app(&account, |app| match app.vault() {
+    with_vault(&account, |app| match app.vault() {
         Some(vault) => Value::Array(
             vault
                 .search(&query)
@@ -2528,7 +2781,7 @@ pub unsafe extern "C" fn pb_list(account: *const c_char, query: *const c_char) -
 pub unsafe extern "C" fn pb_item(account: *const c_char, id: *const c_char) -> *mut c_char {
     let account = text(account);
     let id = text(id);
-    with_app(&account, |app| {
+    with_vault(&account, |app| {
         let Some(vault) = app.vault() else {
             return Value::Null;
         };
@@ -2683,7 +2936,9 @@ pub unsafe extern "C" fn pb_item(account: *const c_char, id: *const c_char) -> *
         }
         // The app edits logins, notes, cards, and identities, where the
         // person may; the web vault edits SSH keys and the newer kinds, and
-        // the item says so (`editInWebVault`), so Edit isn't just gone.
+        // the item says so (`editInWebVault`), so Edit isn't just gone. A
+        // local vault's are in no web vault: they're shown, copied, and
+        // deleted (DESIGN.md in the meta repo, "What works and what doesn't").
         let may_edit = vault.grid(item).edit
             && vault.grid(item).see_passwords
             && vault.keeps_out(item).is_none();
@@ -2692,7 +2947,12 @@ pub unsafe extern "C" fn pb_item(account: *const c_char, id: *const c_char) -> *
             ItemKind::Login | ItemKind::SecureNote | ItemKind::Card | ItemKind::Identity
         );
         view["editable"] = json!(app_edits && may_edit);
-        view["editInWebVault"] = json!(!app_edits && may_edit && !item.deleted);
+        view["editInWebVault"] = json!(!app_edits && may_edit && !item.deleted && !app.is_local());
+        if app.is_local() {
+            // Attachments come to local vaults with piece 12.
+            view["changesAttachments"] = json!(false);
+            view["local"] = json!(true);
+        }
         view
     })
 }
@@ -2710,7 +2970,10 @@ pub unsafe extern "C" fn pb_set_favorite(
 ) -> *mut c_char {
     let account = text(account);
     let (id, favorite) = (text(id), text(favorite) == "true");
-    with_app_waiting(&account, |app| done(app.set_favorite(&id, favorite)))
+    with_vault_waiting(&account, |target| match target {
+        Target::Account(app) => done(app.set_favorite(&id, favorite)),
+        Target::Local(vault) => local_done(vault.set_favorite(&id, favorite)),
+    })
 }
 
 /// The account's archived items (not those in the trash) that a search
@@ -2722,7 +2985,7 @@ pub unsafe extern "C" fn pb_set_favorite(
 pub unsafe extern "C" fn pb_archived(account: *const c_char, query: *const c_char) -> *mut c_char {
     let account = text(account);
     let query = text(query);
-    with_app(&account, |app| match app.vault() {
+    with_vault(&account, |app| match app.vault() {
         Some(vault) => Value::Array(
             vault
                 .archived(&query)
@@ -2743,7 +3006,7 @@ pub unsafe extern "C" fn pb_archived(account: *const c_char, query: *const c_cha
 pub unsafe extern "C" fn pb_trashed(account: *const c_char, query: *const c_char) -> *mut c_char {
     let account = text(account);
     let query = text(query);
-    with_app(&account, |app| match app.vault() {
+    with_vault(&account, |app| match app.vault() {
         Some(vault) => Value::Array(
             vault
                 .trashed(&query)
@@ -2768,9 +3031,13 @@ pub unsafe extern "C" fn pb_set_archived(
 ) -> *mut c_char {
     let account = text(account);
     let (id, archived) = (text(id), text(archived) == "true");
-    with_app_waiting(&account, |app| match app.set_archived(&id, archived) {
-        Ok(synced) => json!({ "ok": true, "synced": synced }),
-        Err(e) => failed(e),
+    with_vault_waiting(&account, |target| match target {
+        Target::Account(app) => match app.set_archived(&id, archived) {
+            Ok(synced) => json!({ "ok": true, "synced": synced }),
+            Err(e) => failed(e),
+        },
+        // Saved on this device: nothing to sync.
+        Target::Local(vault) => local_done(vault.set_archived(&id, archived)),
     })
 }
 
@@ -2785,9 +3052,17 @@ pub unsafe extern "C" fn pb_set_archived(
 #[no_mangle]
 pub unsafe extern "C" fn pb_export_info(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
-        let Some(vault) = app.vault() else {
-            return failed(Error::SignedOut);
+    with_vault(&account, |target| {
+        let Some(vault) = target.vault() else {
+            return match target {
+                Target::Local(_) => local_failed(LocalError::Locked),
+                Target::Account(_) => failed(Error::SignedOut),
+            };
+        };
+        // No organization's policy reaches a local vault.
+        let forbidden_by = match &target {
+            Target::Account(app) => app.export_forbidden_by(),
+            Target::Local(_) => None,
         };
         let own: Vec<&Item> = vault
             .items
@@ -2796,7 +3071,7 @@ pub unsafe extern "C" fn pb_export_info(account: *const c_char) -> *mut c_char {
             .collect();
         json!({
             "ok": true,
-            "forbiddenBy": app.export_forbidden_by(),
+            "forbiddenBy": forbidden_by,
             "items": own.iter().filter(|i| !matches!(i.kind, ItemKind::Other(_))).count(),
             "csvItems": own.iter().filter(|i| matches!(i.kind, ItemKind::Login | ItemKind::SecureNote)).count(),
             "inOrganization": vault.in_an_organization(),
@@ -2816,7 +3091,9 @@ pub unsafe extern "C" fn pb_confirm_export(
 ) -> *mut c_char {
     let account = text(account);
     let password = Zeroizing::new(text(password));
-    with_app_waiting(&account, |app| done(app.confirm_export(&password)))
+    with_app_waiting_or(&account, NotLocal::PasswordAsText, |app| {
+        done(app.confirm_export(&password))
+    })
 }
 
 /// Writes an export at `path`: `format` "json", "csv", or "encrypted_json"
@@ -2836,14 +3113,20 @@ pub unsafe extern "C" fn pb_export(
     let format = text(format);
     let path = text(path);
     let file_password = Zeroizing::new(text(file_password));
-    with_app_waiting(&account, |app| {
+    with_vault_waiting(&account, |target| {
         let Some(format) = crate::export::Format::named(&format) else {
             return failed(Error::Refused("PassBundle doesn't export that format"));
         };
         let password = Some(file_password.as_str()).filter(|p| !p.is_empty());
-        match app.export_to(format, std::path::Path::new(&path), password) {
-            Ok(made) => json!({ "ok": true, "items": made.items, "leftOut": made.left_out }),
-            Err(e) => failed(e),
+        let path = std::path::Path::new(&path);
+        let wrote = |made: crate::app::Exported| json!({ "ok": true, "items": made.items, "leftOut": made.left_out });
+        match target {
+            Target::Account(app) => app
+                .export_to(format, path, password)
+                .map_or_else(failed, wrote),
+            Target::Local(vault) => vault
+                .export_to(format, path, password)
+                .map_or_else(local_failed, wrote),
         }
     })
 }
@@ -2903,7 +3186,7 @@ pub unsafe extern "C" fn pb_import_read(
     let format = text(format);
     let path = text(path);
     let file_password = Zeroizing::new(text(file_password));
-    with_app_waiting(&account, |app| {
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
         let Some(format) = crate::import::Format::named(&format) else {
             return failed(Error::Refused(
                 "PassBundle doesn't import that format yet; import it in the web vault",
@@ -2935,7 +3218,7 @@ pub unsafe extern "C" fn pb_import_read(
 pub unsafe extern "C" fn pb_import_save(account: *const c_char, to: *const c_char) -> *mut c_char {
     let account = text(account);
     let to = text(to);
-    with_app_waiting(&account, |app| {
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
         let destination = match to.strip_prefix("folder:") {
             Some(id) => crate::app::Destination::SharedFolder(id.to_owned()),
             None => crate::app::Destination::Personal,
@@ -2962,7 +3245,7 @@ pub unsafe extern "C" fn pb_import_save(account: *const c_char, to: *const c_cha
 #[no_mangle]
 pub unsafe extern "C" fn pb_import_cancel(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
+    with_app_or(&account, NotLocal::NotYet, |app| {
         app.cancel_import();
         json!({ "ok": true })
     })
@@ -3032,6 +3315,12 @@ pub unsafe extern "C" fn pb_set_screenshots(screenshots: *const c_char) -> *mut 
 pub unsafe extern "C" fn pb_icon(account: *const c_char, host: *const c_char) -> *mut c_char {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let (account, host) = (text(account), text(host));
+    // A local vault's items show their letter, never an icon (DESIGN.md in
+    // the meta repo, choice 8): it has no server to ask, and nobody else is
+    // asked which sites are in it.
+    if is_local(&account) {
+        return out(json!({ "ok": true, "icon": null }));
+    }
     // Only a host name the core would make.
     if crate::icons::host_of(&format!("https://{host}")).as_deref() != Some(host.as_str()) {
         return out(json!({ "ok": false, "error": "not a website's host" }));
@@ -3182,14 +3471,17 @@ pub unsafe extern "C" fn pb_reminders(
         .iter()
         .filter_map(|day| expiration::Date::parse_iso(day))
         .collect();
-    with_app(&account, |app| match app.reminders(&delivered) {
-        Ok(found) => json!({
+    let said = |found: expiration::Check| {
+        json!({
             "ok": true,
             "title": expiration::words(found.due),
             "due": found.due,
             "standing": found.standing,
-        }),
-        Err(e) => failed(e),
+        })
+    };
+    with_vault(&account, |target| match target {
+        Target::Account(app) => app.reminders(&delivered).map_or_else(failed, said),
+        Target::Local(vault) => vault.reminders(&delivered).map_or_else(local_failed, said),
     })
 }
 
@@ -3225,8 +3517,8 @@ pub unsafe extern "C" fn pb_health(account: *const c_char) -> *mut c_char {
     let account = text(account);
     let mut logins = None;
     let mut expiring = Vec::new();
-    let _ = app_value(&account, |app| {
-        if let Some(vault) = app.vault() {
+    let _ = vault_value(&account, |target| {
+        if let Some(vault) = target.vault() {
             logins = Some(crate::health::logins(vault));
             expiring = expiration::expiring(vault, expiration::Date::today())
                 .into_iter()
@@ -3479,9 +3771,15 @@ pub unsafe extern "C" fn pb_create_folder(
 ) -> *mut c_char {
     let account = text(account);
     let name = text(name);
-    with_app_waiting(&account, |app| match app.create_folder(&name) {
-        Ok(id) => json!({ "ok": true, "id": id }),
-        Err(e) => failed(e),
+    with_vault_waiting(&account, |target| match target {
+        Target::Account(app) => match app.create_folder(&name) {
+            Ok(id) => json!({ "ok": true, "id": id }),
+            Err(e) => failed(e),
+        },
+        Target::Local(vault) => match vault.create_folder(&name) {
+            Ok(id) => json!({ "ok": true, "id": id }),
+            Err(e) => local_failed(e),
+        },
     })
 }
 
@@ -3521,13 +3819,29 @@ pub unsafe extern "C" fn pb_change_password_page(
     let (account, id) = (text(account), text(id));
     let mut websites = Vec::new();
     let mut source = None;
-    let asked = app_value(&account, |app| match app.change_password_websites(&id) {
-        Ok(found) => {
-            websites = found;
-            source = app.icon_source();
-            json!({ "ok": true })
-        }
-        Err(e) => failed(e),
+    let asked = vault_value(&account, |target| match target {
+        Target::Account(app) => match app.change_password_websites(&id) {
+            Ok(found) => {
+                websites = found;
+                source = app.icon_source();
+                json!({ "ok": true })
+            }
+            Err(e) => failed(e),
+        },
+        // The app's own list, then the site itself: a local vault's server
+        // is no one's (DESIGN.md in the meta repo, "Nothing on the network").
+        Target::Local(vault) => match vault.vault() {
+            None => local_failed(LocalError::Locked),
+            Some(opened) => match opened.item(&id) {
+                None => local_failed(LocalError::NoSuchItem),
+                Some(item) => {
+                    if item.kind == ItemKind::Login {
+                        websites = crate::change_password::websites(&item.uris);
+                    }
+                    json!({ "ok": true })
+                }
+            },
+        },
     });
     if asked["ok"] != true {
         return out(asked);
@@ -3568,7 +3882,10 @@ pub unsafe extern "C" fn pb_rename_folder(
 ) -> *mut c_char {
     let account = text(account);
     let (id, name) = (text(id), text(name));
-    with_app_waiting(&account, |app| done(app.rename_folder(&id, &name)))
+    with_vault_waiting(&account, |target| match target {
+        Target::Account(app) => done(app.rename_folder(&id, &name)),
+        Target::Local(vault) => local_done(vault.rename_folder(&id, &name)),
+    })
 }
 
 /// Deletes a folder; its items stay, in no folder: `{ok}`, or the words to show.
@@ -3582,7 +3899,10 @@ pub unsafe extern "C" fn pb_delete_folder(
 ) -> *mut c_char {
     let account = text(account);
     let id = text(id);
-    with_app_waiting(&account, |app| done(app.delete_folder(&id)))
+    with_vault_waiting(&account, |target| match target {
+        Target::Account(app) => done(app.delete_folder(&id)),
+        Target::Local(vault) => local_done(vault.delete_folder(&id)),
+    })
 }
 
 /// Saves one of an item's attachments to the Downloads folder (docs/core.md,
@@ -3678,8 +3998,12 @@ pub unsafe extern "C" fn pb_attach_file(
     out(attach_file(&account, &id, &path, &name))
 }
 
-/// What `pb_attach_file` does.
+/// What `pb_attach_file` does. A local vault's attachments are piece 12's:
+/// refused before anything is read.
 fn attach_file(account: &str, id: &str, path: &str, name: &str) -> Value {
+    if is_local(account) {
+        return NotLocal::NotYet.refused();
+    }
     upload_file(account, |on_app| {
         let path = std::path::Path::new(path);
         match crate::app::attach(on_app, id, path, name, &UPLOAD) {
@@ -3792,7 +4116,7 @@ pub unsafe extern "C" fn pb_delete_attachment(
 ) -> *mut c_char {
     let account = text(account);
     let (id, attachment_id) = (text(id), text(attachment_id));
-    with_app_waiting(&account, |app| {
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
         match app.delete_attachment(&id, &attachment_id) {
             Ok(synced) => json!({ "ok": true, "synced": synced }),
             Err(e) => failed(e),
@@ -3948,7 +4272,8 @@ pub(crate) fn passkey_assert(
     };
     accounts_value(|accounts| {
         lock_if_due(accounts);
-        on_account(accounts, account, |app| {
+        // A local vault's passkeys are piece 9's.
+        on_account(accounts, account, NotLocal::NotYet, |app| {
             match app.passkey_assert(id, rp_id, &hash, user_verified) {
                 Ok(a) => json!({
                     "ok": true,
@@ -4142,7 +4467,8 @@ pub(crate) fn passkey_create(request: &str) -> Value {
     let account = r["account"].as_str().unwrap_or_default().to_owned();
     accounts_value(|accounts| {
         lock_if_due(accounts);
-        on_account(accounts, &account, |app| {
+        // A local vault's passkeys are piece 9's.
+        on_account(accounts, &account, NotLocal::NotYet, |app| {
             match app.passkey_create(&crate::app::NewPasskey {
                 rp_id: &rp_id,
                 rp_name: rp_name.as_deref(),
@@ -4181,7 +4507,7 @@ pub(crate) fn passkey_create(request: &str) -> Value {
 pub(crate) fn check_master_password(account: &str, password: &str) -> Value {
     accounts_value(|accounts| {
         lock_if_due(accounts);
-        on_account(accounts, account, |app| {
+        on_account(accounts, account, NotLocal::PasswordAsText, |app| {
             done(app.check_master_password(password))
         })
     })
@@ -4267,12 +4593,14 @@ fn push_value(account: &str, then: impl FnOnce(&crate::push::PushCall) -> Value 
                     if account.is_empty() {
                         return failed(Error::SignedOut);
                     }
-                    on_account(accounts, account, |app| match app.push_call() {
-                        Ok(c) => {
-                            call = Some(c);
-                            json!({ "ok": true })
+                    on_account(accounts, account, NotLocal::Account, |app| {
+                        match app.push_call() {
+                            Ok(c) => {
+                                call = Some(c);
+                                json!({ "ok": true })
+                            }
+                            Err(e) => failed(e),
                         }
-                        Err(e) => failed(e),
                     })
                 });
                 match call {
@@ -4544,7 +4872,7 @@ pub unsafe extern "C" fn pb_confirm_master_password(
     let account = text(account);
     let id = text(id);
     let password = Zeroizing::new(text(password));
-    with_app_waiting(&account, |app| {
+    with_app_waiting_or(&account, NotLocal::PasswordAsText, |app| {
         done(app.confirm_master_password(&id, &password))
     })
 }
@@ -4562,7 +4890,7 @@ pub unsafe extern "C" fn pb_reveal(
 ) -> *mut c_char {
     let account = text(account);
     let (id, what) = (text(id), text(what));
-    with_app(&account, |app| {
+    with_vault(&account, |app| {
         let Some(item) = app.vault().and_then(|v| v.item(&id)) else {
             return Value::Null;
         };
@@ -4607,7 +4935,10 @@ pub unsafe extern "C" fn pb_copy(
 ) -> *mut c_char {
     let account = text(account);
     let (id, what) = (text(id), text(what));
-    with_app(&account, |app| done(app.copy(&id, &what)))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => done(app.copy(&id, &what)),
+        Target::Local(vault) => local_done(vault.copy(&id, &what)),
+    })
 }
 
 /// The item's current one-time code and the seconds it has left; null
@@ -4619,7 +4950,7 @@ pub unsafe extern "C" fn pb_copy(
 pub unsafe extern "C" fn pb_totp(account: *const c_char, id: *const c_char) -> *mut c_char {
     let account = text(account);
     let id = text(id);
-    with_app(&account, |app| {
+    with_vault(&account, |app| {
         // Not for someone whose shared folder hides the item's passwords,
         // nor without Premium or an organization that gives codes.
         let Some(secret) = app
@@ -4664,7 +4995,7 @@ pub unsafe extern "C" fn pb_field_code(
     let account = text(account);
     let id = text(id);
     let index = text(index).parse::<usize>().ok();
-    with_app(&account, |app| {
+    with_vault(&account, |app| {
         let Some(index) = index else {
             return Value::Null;
         };
@@ -4716,7 +5047,7 @@ pub unsafe extern "C" fn pb_save(
     let account = text(account);
     let id = text(id);
     let draft_json = Zeroizing::new(text(draft));
-    with_app_waiting(&account, |app| {
+    with_vault_waiting(&account, |app| {
         let d: Value = match serde_json::from_str(&draft_json) {
             Ok(d) => d,
             Err(e) => {
@@ -4869,15 +5200,20 @@ pub unsafe extern "C" fn pb_save(
         if asks && d["grant"].as_u64() != Some(app.grant()) {
             return failed(Error::MasterPasswordFirst);
         }
-        // Saved once the server has it: `synced` says whether the sync
-        // after it came through (App::save).
-        match app.save(
-            Some(id.as_str()).filter(|i| !i.is_empty()),
-            &draft,
-            &collections,
-        ) {
-            Ok(saved) => json!({ "ok": true, "id": saved.id, "synced": saved.synced }),
-            Err(e) => failed(e),
+        let id = Some(id.as_str()).filter(|i| !i.is_empty());
+        match app {
+            // Saved once the server has it: `synced` says whether the sync
+            // after it came through (App::save).
+            Target::Account(app) => match app.save(id, &draft, &collections) {
+                Ok(saved) => json!({ "ok": true, "id": saved.id, "synced": saved.synced }),
+                Err(e) => failed(e),
+            },
+            // Saved on this device, merged with another window's save
+            // (local/vault.rs): nothing to sync.
+            Target::Local(vault) => match vault.save(id, &draft) {
+                Ok(id) => json!({ "ok": true, "id": id }),
+                Err(e) => local_failed(e),
+            },
         }
     })
 }
@@ -4888,7 +5224,10 @@ pub unsafe extern "C" fn pb_save(
 pub unsafe extern "C" fn pb_trash(account: *const c_char, id: *const c_char) -> *mut c_char {
     let account = text(account);
     let id = text(id);
-    with_app_waiting(&account, |app| done(app.trash(&id)))
+    with_vault_waiting(&account, |target| match target {
+        Target::Account(app) => done(app.trash(&id)),
+        Target::Local(vault) => local_done(vault.trash(&id)),
+    })
 }
 
 /// What `pb_bulk` would do with several items (docs/core.md, "Selecting
@@ -4908,9 +5247,19 @@ pub unsafe extern "C" fn pb_bulk_plan(
     let account = text(account);
     let ids: Vec<String> = serde_json::from_str(&text(ids)).unwrap_or_default();
     let action = text(action);
-    with_app(&account, |app| {
-        let plan = crate::app::Bulk::from_json(&action).and_then(|a| app.bulk_plan(&ids, &a));
-        plan.map_or_else(failed, |plan| plan.json())
+    with_vault(&account, |target| {
+        let action = match crate::app::Bulk::from_json(&action) {
+            Ok(action) => action,
+            Err(e) => return failed(e),
+        };
+        match target {
+            Target::Account(app) => app
+                .bulk_plan(&ids, &action)
+                .map_or_else(failed, |plan| plan.json()),
+            Target::Local(vault) => vault
+                .bulk_plan(&ids, &action)
+                .map_or_else(local_failed, |plan| plan.json()),
+        }
     })
 }
 
@@ -4934,11 +5283,23 @@ pub unsafe extern "C" fn pb_bulk(
     let ids: Vec<String> = serde_json::from_str(&text(ids)).unwrap_or_default();
     let action = text(action);
     let password = Zeroizing::new(text(password));
-    with_app_waiting(&account, |app| {
+    with_vault_waiting(&account, |target| {
         let password = Some(password.as_str()).filter(|p| !p.is_empty());
-        let outcome =
-            crate::app::Bulk::from_json(&action).and_then(|a| app.bulk(&ids, &a, password));
-        outcome.map_or_else(failed, |outcome| outcome.json())
+        let action = match crate::app::Bulk::from_json(&action) {
+            Ok(action) => action,
+            Err(e) => return failed(e),
+        };
+        match target {
+            Target::Account(app) => app
+                .bulk(&ids, &action, password)
+                .map_or_else(failed, |outcome| outcome.json()),
+            // A local vault's master password crosses as bytes
+            // (`pb_local_bulk`); without it, the same.
+            Target::Local(_) if password.is_some() => NotLocal::PasswordAsText.refused(),
+            Target::Local(vault) => vault
+                .bulk(&ids, &action, None)
+                .map_or_else(local_failed, |outcome| outcome.json()),
+        }
     })
 }
 
@@ -4963,11 +5324,20 @@ pub unsafe extern "C" fn pb_generate(
             Err(_) => return out(failed(Error::Damaged("those choices"))),
         },
     };
-    with_app(&account, |app| {
-        let options = options.unwrap_or_else(|| app.generator_options());
-        match app.generate(&options) {
-            Ok((p, held)) => json!({ "ok": true, "password": p.as_str(), "options": held }),
-            Err(e) => failed(e),
+    with_vault(&account, |target| match target {
+        Target::Account(app) => {
+            let options = options.unwrap_or_else(|| app.generator_options());
+            match app.generate(&options) {
+                Ok((p, held)) => json!({ "ok": true, "password": p.as_str(), "options": held }),
+                Err(e) => failed(e),
+            }
+        }
+        Target::Local(vault) => {
+            let options = options.unwrap_or_else(|| vault.generator_options());
+            match vault.generate(&options) {
+                Ok((p, held)) => json!({ "ok": true, "password": p.as_str(), "options": held }),
+                Err(e) => local_failed(e),
+            }
         }
     })
 }
@@ -4984,7 +5354,10 @@ pub unsafe extern "C" fn pb_keep_generated(
 ) -> *mut c_char {
     let account = text(account);
     let shown = Zeroizing::new(text(shown));
-    with_app(&account, |app| done(app.keep_generated(&shown)))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => done(app.keep_generated(&shown)),
+        Target::Local(vault) => local_done(vault.keep_generated(&shown)),
+    })
 }
 
 /// Copies what the person selected in a secret field they showed (a
@@ -5002,7 +5375,10 @@ pub unsafe extern "C" fn pb_copy_typed(
 ) -> *mut c_char {
     let account = text(account);
     let selected = Zeroizing::new(text(selected));
-    with_app(&account, |app| done(app.copy_typed(&selected)))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => done(app.copy_typed(&selected)),
+        Target::Local(vault) => local_done(vault.copy_typed(&selected)),
+    })
 }
 
 /// Keeps what the person selected in a secret field they showed for a
@@ -5019,7 +5395,10 @@ pub unsafe extern "C" fn pb_keep_typed(
 ) -> *mut c_char {
     let account = text(account);
     let selected = Zeroizing::new(text(selected));
-    with_app(&account, |app| done(app.keep_typed(&selected)))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => done(app.keep_typed(&selected)),
+        Target::Local(vault) => local_done(vault.keep_typed(&selected)),
+    })
 }
 
 /// The generator's history (`App::generator_history`): what it made that the
@@ -5032,15 +5411,18 @@ pub unsafe extern "C" fn pb_keep_typed(
 #[no_mangle]
 pub unsafe extern "C" fn pb_generator_history(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| match app.generator_history() {
-        Ok(kept) => json!({
+    let listed = |kept: &[(Zeroizing<String>, u64)]| {
+        json!({
             "ok": true,
             "history": kept
                 .iter()
                 .map(|(value, at)| json!({ "value": value.as_str(), "at": at }))
                 .collect::<Vec<_>>(),
-        }),
-        Err(e) => failed(e),
+        })
+    };
+    with_vault(&account, |target| match target {
+        Target::Account(app) => app.generator_history().map_or_else(failed, listed),
+        Target::Local(vault) => vault.generator_history().map_or_else(local_failed, listed),
     })
 }
 
@@ -5051,8 +5433,11 @@ pub unsafe extern "C" fn pb_generator_history(account: *const c_char) -> *mut c_
 #[no_mangle]
 pub unsafe extern "C" fn pb_clear_generator_history(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
-        app.clear_generator_history();
+    with_vault(&account, |target| {
+        match target {
+            Target::Account(app) => app.clear_generator_history(),
+            Target::Local(vault) => vault.clear_generator_history(),
+        }
         json!({ "ok": true })
     })
 }
@@ -5065,7 +5450,10 @@ pub unsafe extern "C" fn pb_clear_generator_history(account: *const c_char) -> *
 #[no_mangle]
 pub unsafe extern "C" fn pb_generator_options(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| json!(app.generator_options()))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => json!(app.generator_options()),
+        Target::Local(vault) => json!(vault.generator_options()),
+    })
 }
 
 /// The organizations' "Password generator" policy (docs/core.md, "New
@@ -5079,7 +5467,11 @@ pub unsafe extern "C" fn pb_generator_options(account: *const c_char) -> *mut c_
 #[no_mangle]
 pub unsafe extern "C" fn pb_generator_policy(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| json!(app.generator_policy()))
+    with_vault(&account, |target| match target {
+        Target::Account(app) => json!(app.generator_policy()),
+        // No organization's policy reaches a local vault.
+        Target::Local(_) => json!(crate::generator_policy::GeneratorPolicy::default()),
+    })
 }
 
 /// The person's plans, for Settings (core/src/plans.rs; DESIGN.md in the
@@ -5234,7 +5626,7 @@ fn profile_json(profile: &passbundle_browsers::Profile) -> Value {
 #[no_mangle]
 pub unsafe extern "C" fn pb_browser_profiles(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
+    with_app_or(&account, NotLocal::NotYet, |app| {
         let Some((home, _)) = browsers_here() else {
             return json!({ "ok": true, "profiles": [], "guided": [], "ask": false, "keepsItemsOut": null });
         };
@@ -5278,7 +5670,7 @@ pub unsafe extern "C" fn pb_browser_profiles(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_browser_import_offer(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app(&account, |app| {
+    with_app_or(&account, NotLocal::NotYet, |app| {
         if app.browser_import_offered() || app.vault().is_none() {
             return json!({ "ok": true, "offer": false });
         }
@@ -5314,7 +5706,7 @@ pub unsafe extern "C" fn pb_browser_import(
     use crate::browser_import::Outcome;
     let account = text(account);
     let request = Zeroizing::new(text(request));
-    with_app_waiting(&account, |app| {
+    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
         let Ok(asked) = serde_json::from_str::<Value>(&request) else {
             return failed(Error::Malformed(
                 "an import request the core can't read".into(),
@@ -5394,7 +5786,7 @@ pub unsafe extern "C" fn pb_browser_turn_off(
     use crate::browser_import::TurnOff;
     let account = text(account);
     let ids: Vec<String> = serde_json::from_str(&text(ids)).unwrap_or_default();
-    with_app(&account, |app| {
+    with_app_or(&account, NotLocal::NotYet, |app| {
         let Some((home, _)) = browsers_here() else {
             return json!({ "ok": true, "profiles": [] });
         };
@@ -5470,6 +5862,182 @@ pub extern "C" fn pb_test_browsers_read() -> *mut c_char {
             .unwrap_or_else(|p| p.into_inner()),
     );
     out(json!({ "ok": true, "read": read }))
+}
+
+// A local vault's life (DESIGN.md in the meta repo, "A local vault in the
+// core (piece 4)", "The bridge"): its master password crosses as bytes and a
+// length, never as text, so it's never cut at a zero byte or changed where
+// it isn't UTF-8 before the core puts it in NFC. The app's Dart calls none
+// of these before piece 7.
+
+/// Makes a local vault named `name`, under a new master password (checked
+/// as the design says, in NFC: broken text, a character PassBundle doesn't
+/// know, fewer than 12 characters, or not strong, and only the first
+/// problem is said): `{ok, id}`, its id here, and it's open. Refused when
+/// five accounts and vaults are here.
+///
+/// # Safety
+/// `name` is null or a NUL-terminated UTF-8 string, and `password` is null
+/// or points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_make(
+    name: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let name = text(name);
+    let password = password_bytes(password, len);
+    with_accounts(|accounts| match accounts.make_local(&password, &name) {
+        Ok(id) => json!({ "ok": true, "id": id }),
+        Err(e) => local_failed(e),
+    })
+}
+
+/// Opens a local vault with its master password, however its characters
+/// were typed (NFC): `{ok}`, or the words with how many wrong ones in a row
+/// (`tries`; after three, the words say the file may have been changed).
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, and `password` is null or
+/// points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_open(
+    id: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let id = text(id);
+    let password = password_bytes(password, len);
+    with_accounts_waiting(|accounts| match accounts.local(&id) {
+        Some(vault) => local_done(vault.unlock(&password)),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// Deletes a local vault, its folder and everything in it, once its master
+/// password is given: `{ok}`, or the words to show. It can't be undone.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, and `password` is null or
+/// points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_delete(
+    id: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let id = text(id);
+    let password = password_bytes(password, len);
+    with_accounts_waiting(|accounts| local_done(accounts.delete_local(&id, &password)))
+}
+
+/// A new master password for a local vault: the current one typed again
+/// (never a PIN or biometrics), then the new one, checked as making a vault
+/// checks it. `{ok, oldCopies}`: how many of its earlier copies on this
+/// device still open with the old one, which couldn't be deleted.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string; `current` and `new` are
+/// each null or point to `current_len` and `new_len` readable bytes, for
+/// the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_new_password(
+    id: *const c_char,
+    current: *const u8,
+    current_len: usize,
+    new: *const u8,
+    new_len: usize,
+) -> *mut c_char {
+    let id = text(id);
+    let current = password_bytes(current, current_len);
+    let new = password_bytes(new, new_len);
+    with_accounts_waiting(|accounts| match accounts.local(&id) {
+        Some(vault) => match vault.change_password(&current, &new) {
+            Ok(left) => json!({ "ok": true, "oldCopies": left.len() }),
+            Err(e) => local_failed(e),
+        },
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// The master password, for an item of a local vault that asks for it
+/// again (`pb_confirm_master_password` for an account's): `{ok}`, and that
+/// item's secrets may be used, or the words to show.
+///
+/// # Safety
+/// `id` and `item` are each null or a NUL-terminated UTF-8 string, and
+/// `password` is null or points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_confirm_master_password(
+    id: *const c_char,
+    item: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let (id, item) = (text(id), text(item));
+    let password = password_bytes(password, len);
+    with_accounts_waiting(|accounts| match accounts.local(&id) {
+        Some(vault) => local_done(vault.confirm_master_password(&item, &password)),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// The master password, to export a local vault (`pb_confirm_export` for an
+/// account's): `{ok}`, good for one export (`pb_export`) within ten
+/// minutes, or the words to show.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, and `password` is null or
+/// points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_confirm_export(
+    id: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let id = text(id);
+    let password = password_bytes(password, len);
+    with_accounts_waiting(|accounts| match accounts.local(&id) {
+        Some(vault) => local_done(vault.confirm_export(&password)),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// `pb_bulk`, on a local vault, with its master password for the items
+/// that ask for it (as bytes; a length of 0 leaves them as they are). A
+/// wrong one does nothing at all. `{ok, done, skipped, failed}`, as
+/// `pb_bulk` answers, with `changed` among the reasons for an item another
+/// PassBundle window changed since.
+///
+/// # Safety
+/// `id`, `ids`, and `action` are each null or a NUL-terminated UTF-8
+/// string, and `password` is null or points to `len` readable bytes, for
+/// the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_bulk(
+    id: *const c_char,
+    ids: *const c_char,
+    action: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let id = text(id);
+    let ids: Vec<String> = serde_json::from_str(&text(ids)).unwrap_or_default();
+    let action = text(action);
+    let password = password_bytes(password, len);
+    with_accounts_waiting(|accounts| {
+        let action = match crate::app::Bulk::from_json(&action) {
+            Ok(action) => action,
+            Err(e) => return failed(e),
+        };
+        let typed = Some(password.as_slice()).filter(|p| !p.is_empty());
+        match accounts.local(&id) {
+            Some(vault) => vault
+                .bulk(&ids, &action, typed)
+                .map_or_else(local_failed, |outcome| outcome.json()),
+            None => local_failed(LocalError::Missing),
+        }
+    })
 }
 
 /// Frees a string the core returned.
@@ -5647,6 +6215,10 @@ pub unsafe extern "C" fn pb_send_file(
     password: *const c_char,
 ) -> *mut c_char {
     let account = text(account);
+    // A local vault has no Send: refused before anything is read.
+    if is_local(&account) {
+        return out(NotLocal::Account.refused());
+    }
     let draft_json = Zeroizing::new(text(draft));
     let (path, name) = (text(path), text(name));
     let password = Zeroizing::new(text(password));

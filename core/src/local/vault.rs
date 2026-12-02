@@ -48,16 +48,23 @@
 //! ```
 
 use std::fmt;
+use std::time::{Instant, SystemTime};
 
 use zeroize::Zeroizing;
 
 use super::edit::{folder_of, Change, List, Refused, Step};
 use super::{
-    items, json, Body, CantSet, FileError, FolderId, KeepError, Kept, Local, MasterPassword,
-    NewMasterPassword, Opening, Previous, PreviousCopy, Unlocked,
+    items, json, Body, CantSet, Choice, FileError, FolderId, KeepError, Kept, Local,
+    MasterPassword, NewMasterPassword, Opening, Previous, PreviousCopy, Unlocked,
 };
+use crate::autolock::{AutoLock, Preferences};
 use crate::crypto::SymmetricKey;
 use crate::vault::{now_iso8601, Item, ItemDraft, ItemKind, Vault};
+
+mod choices;
+mod export;
+mod marks;
+mod values;
 
 /// How many times a change is made again on another process's save before
 /// it gives up: each try takes the lock again.
@@ -74,6 +81,15 @@ pub struct LocalVault {
     /// for it again, or forgotten (locking), as `App::grant` does: an editor
     /// opened under one grant can't save under another.
     grant: u64,
+    /// When to lock by itself (`Choice::Preferences`), and when it was last
+    /// used (choices.rs).
+    preferences: Preferences,
+    autolock: AutoLock,
+    /// What the person selected in a secret field they showed, for a phone's
+    /// own copying to take, as `App::keep_typed` keeps it: locked too, since
+    /// the master password's field is on the lock screen; wiped as it's
+    /// taken, and when the vault locks (values.rs).
+    typed: Option<Zeroizing<String>>,
 }
 
 /// What's in memory while it's unlocked, all of it dropped (and wiped) when
@@ -90,6 +106,14 @@ struct Open {
     /// Previous copies that open with an old master password and couldn't
     /// be deleted.
     old_copies: Vec<PreviousCopy>,
+    /// The generator's last value, which its Copy copies, and its history:
+    /// what it made that the person copied or used, newest first, with when
+    /// (values.rs). In memory only.
+    generated: Option<Zeroizing<String>>,
+    generator_history: Vec<(Zeroizing<String>, u64)>,
+    /// When the master password was given to export (export.rs): one
+    /// export, within `EXPORT_CONFIRMATION_LASTS`.
+    export_confirmed: Option<Instant>,
 }
 
 /// Why something wasn't done to a local vault. Whatever it is, nothing was
@@ -158,14 +182,19 @@ pub enum LocalError {
     MasterPasswordFirst,
     /// SSH keys and upstream's newer kinds: the app can't edit them yet.
     CantEditKind,
-    /// A kind of item a newer PassBundle made.
+    /// A kind of item a newer PassBundle made: it can be trashed, restored,
+    /// and deleted for good, and nothing else.
     NewerKind,
+    /// The item is in the trash: restore it first.
+    InTrash,
     /// A local vault has no organizations.
     NoOrganizations,
     /// A folder needs a name.
     FolderName,
     /// What the core's item code says (a reserved field's name, say).
     Core(crate::Error),
+    /// Five accounts and local vaults are here already.
+    TooMany,
 }
 
 impl From<KeepError> for LocalError {
@@ -225,14 +254,21 @@ impl LocalVault {
         Ok(vault)
     }
 
-    /// A vault in `local/`, locked.
+    /// A vault in `local/`, locked, with its choices of when to lock.
     pub fn locked(local: &Local, id: FolderId) -> LocalVault {
+        let preferences = local
+            .read_choice(&id, Choice::Preferences)
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         LocalVault {
             local: local.clone(),
             id,
             open: None,
             wrong_tries: 0,
             grant: 0,
+            preferences,
+            autolock: AutoLock::new(Instant::now(), SystemTime::now()),
+            typed: None,
         }
     }
 
@@ -316,17 +352,25 @@ impl LocalVault {
             Ok(None) | Err(_) => Vec::new(),
         };
         self.wrong_tries = 0;
+        // Opening it is using it: its wait to lock starts now.
+        self.autolock.used(Instant::now(), SystemTime::now());
         self.open = Some(Open {
             kept,
             body,
             vault,
             reprompted: None,
             old_copies,
+            generated: None,
+            generator_history: Vec::new(),
+            export_confirmed: None,
         });
     }
 
-    /// Locks it: its keys, body, and items are dropped, each wiped.
+    /// Locks it: its keys, body, and items are dropped, each wiped, with the
+    /// generator's last value and history and what was selected in a secret
+    /// field.
     pub fn lock(&mut self) {
+        self.typed = None;
         if self.open.take().is_some() {
             self.grant += 1;
         }
@@ -435,23 +479,46 @@ impl LocalVault {
     /// vault here and the change is made again on it, refused if anything
     /// it touches isn't what it had.
     fn commit(&mut self, change: &Change) -> Result<(), LocalError> {
-        for _ in 0..TRIES {
+        self.commit_each(change.clone(), false).map(|_| ())
+    }
+
+    /// `commit`, where with `each` every item is a change of its own (a
+    /// bulk action): an item that isn't what it had is left out, and the
+    /// rest are saved. Answers the items left out; with all of them left
+    /// out, nothing is saved.
+    fn commit_each(&mut self, mut change: Change, each: bool) -> Result<Vec<String>, LocalError> {
+        let mut left = Vec::new();
+        let mut tries = 0;
+        while tries < TRIES {
             let open = self.open.as_mut().ok_or(LocalError::Locked)?;
-            let text = change
-                .made_on(open.body.text())
-                .map_err(|refused| match refused {
-                    Refused::Changed(list, id) => LocalError::Changed {
-                        id,
-                        folder: list == List::Folders,
-                    },
-                    Refused::Damaged => LocalError::OnDisk(FileError::Damaged),
-                    Refused::NoMemory => LocalError::File(FileError::NoMemory),
-                })?;
+            let text = match change.made_on(open.body.text()) {
+                Ok(text) => text,
+                Err(Refused::Changed(List::Items, id)) if each => {
+                    change.steps.retain(|step| step.id != id);
+                    change.removed.retain(|(removed, _)| *removed != id);
+                    left.push(id);
+                    if change.steps.is_empty() {
+                        return Ok(left);
+                    }
+                    continue;
+                }
+                Err(refused) => {
+                    return Err(match refused {
+                        Refused::Changed(list, id) => LocalError::Changed {
+                            id,
+                            folder: list == List::Folders,
+                        },
+                        Refused::Damaged => LocalError::OnDisk(FileError::Damaged),
+                        Refused::NoMemory => LocalError::File(FileError::NoMemory),
+                    })
+                }
+            };
+            tries += 1;
             let body = Body::new(text)?;
             match open.kept.save(&body) {
                 Ok(()) => {
                     open.moved_on(body);
-                    return Ok(());
+                    return Ok(left);
                 }
                 Err(KeepError::Newer(newer)) => {
                     let body = open.kept.take(*newer);
@@ -569,7 +636,10 @@ impl LocalVault {
             }
         };
         let id = step.id.clone();
-        self.commit(&Change::of(step))?;
+        let mut change = Change::of(step);
+        // A folder another PassBundle deleted meanwhile isn't one to put it in.
+        change.folders.extend(draft.folder_id.clone());
+        self.commit(&change)?;
         Ok(id)
     }
 
@@ -643,6 +713,7 @@ impl LocalVault {
             steps,
             removed: vec![(id.to_owned(), now)],
             emptied: vec![(id.to_owned(), had)],
+            folders: Vec::new(),
         };
         self.commit(&change)
     }
@@ -757,10 +828,12 @@ impl fmt::Display for LocalError {
             LocalError::NoSuchFolder => write!(f, "That folder isn't here anymore."),
             LocalError::MasterPasswordFirst => write!(f, "This item asks for your master password first."),
             LocalError::CantEditKind => write!(f, "PassBundle can't edit this kind of item yet."),
-            LocalError::NewerKind => write!(f, "A newer version of PassBundle made this item. Update PassBundle to edit it."),
+            LocalError::NewerKind => write!(f, "A newer version of PassBundle made this item. Update PassBundle to change it."),
+            LocalError::InTrash => write!(f, "This item is in the trash. Restore it first."),
             LocalError::NoOrganizations => write!(f, "A vault on this device has no organizations, so an item can't go in one."),
             LocalError::FolderName => write!(f, "A folder needs a name."),
             LocalError::Core(error) => write!(f, "{error}"),
+            LocalError::TooMany => write!(f, "PassBundle keeps up to {} accounts and vaults on this device. Delete a vault or sign out of an account to add another.", crate::accounts::MOST),
         }
     }
 }

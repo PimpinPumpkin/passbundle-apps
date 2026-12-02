@@ -35,7 +35,7 @@ use crate::synced_settings::{self, Known};
 use crate::two_step::{self, Offer};
 use crate::vault::{Item, ItemDraft, Sync, Vault};
 
-mod bulk;
+pub(crate) mod bulk;
 mod fill_plan;
 mod pin;
 mod recovery;
@@ -48,7 +48,8 @@ pub use send_files::{send_file, MakingFileSend};
 mod sends;
 pub use sends::SavedSend;
 mod transfer;
-pub use transfer::{Destination, Exported, ImportRead, ImportSaved};
+pub(crate) use transfer::CONFIRM_FIRST;
+pub use transfer::{Destination, Exported, ImportRead, ImportSaved, EXPORT_CONFIRMATION_LASTS};
 #[cfg(test)]
 mod memory_tests;
 #[cfg(test)]
@@ -156,6 +157,22 @@ pub struct SsoWait {
 
 /// How many of what the generator made its history keeps.
 pub const GENERATOR_HISTORY: usize = 20;
+
+/// Puts what the generator shows at the top of its history, with when
+/// (seconds since 1970): once each, so the same one again moves to the top,
+/// and at most `GENERATOR_HISTORY`. An account's and a local vault's alike.
+pub(crate) fn keep_in_history(history: &mut Vec<(Zeroizing<String>, u64)>, shown: &str) {
+    if shown.is_empty() {
+        return;
+    }
+    history.retain(|(kept, _)| kept.as_str() != shown);
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    history.insert(0, (Zeroizing::new(shown.to_owned()), now));
+    history.truncate(GENERATOR_HISTORY);
+}
 
 pub struct App {
     /// This account's own id on this device (accounts.rs): its folder's
@@ -1681,18 +1698,7 @@ impl App {
             return Err(Error::SignedOut);
         }
         self.generated = Some(Zeroizing::new(shown.to_owned()));
-        if !shown.is_empty() {
-            // Once each: the same one again moves to the top.
-            self.generator_history
-                .retain(|(kept, _)| kept.as_str() != shown);
-            let now = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            self.generator_history
-                .insert(0, (Zeroizing::new(shown.to_owned()), now));
-            self.generator_history.truncate(GENERATOR_HISTORY);
-        }
+        keep_in_history(&mut self.generator_history, shown);
         Ok(())
     }
 
@@ -3206,8 +3212,7 @@ impl App {
             .as_ref()
             .and_then(|v| v.item(id))
             .ok_or(Error::Damaged("no such item"))?;
-        let plain_detail = item.details.iter().any(|d| d.key == what && !d.secret);
-        if what == "username" || crate::vault::PLAIN_DETAILS.contains(&what) || plain_detail {
+        if copies_plain(item, what) {
             return clipboard::copy_text(&self.value_to_copy(id, what)?);
         }
         clipboard::copy_secret(&self.value_to_copy(id, what)?, clipboard::CLEAR_AFTER)
@@ -3245,73 +3250,91 @@ impl App {
                 .map(|g| Zeroizing::new(g.as_str().to_owned()))
                 .ok_or(Error::Damaged("nothing to copy"));
         }
-        let item = self
-            .vault
-            .as_ref()
-            .and_then(|v| v.item(id))
-            .ok_or(Error::Damaged("no such item"))?;
-        if what != "username" && !self.may_use(item) {
-            return Err(Error::MasterPasswordFirst);
-        }
-        if what == "username" {
-            return Ok(zeroize::Zeroizing::new(
-                item.username.clone().unwrap_or_default(),
-            ));
-        }
-        if let Some(detail) = item.detail(what) {
-            return Ok(detail);
-        }
-        if let Some(detail) = item.details.iter().find(|d| d.key == what) {
-            return Ok(Zeroizing::new(detail.value.as_str().to_owned()));
-        }
-        let secret = match what {
-            "password" => item.password.as_ref().map(|p| p.as_str().to_owned()),
-            "notes" => item.notes.as_ref().map(|n| n.as_str().to_owned()),
-            "totp" => {
-                // Only where Premium or the item's organization gives codes
-                // (codes.rs): the key stays, for the editor.
-                if !self.vault.as_ref().is_some_and(|v| v.shows_code(item)) {
-                    return Err(Error::Refused(crate::codes::NEEDS_PREMIUM));
-                }
-                let totp = crate::totp::Totp::parse(
-                    item.totp
-                        .as_deref()
-                        .ok_or(Error::Damaged("no one-time code"))?,
-                )?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                Some(totp.code_at(now))
-            }
-            // A template's one-time code field's current code
-            // (templates.rs), by the same rule as a login's.
-            other if other.starts_with("fieldCode:") => {
-                if !self.vault.as_ref().is_some_and(|v| v.shows_code(item)) {
-                    return Err(Error::Refused(crate::codes::NEEDS_PREMIUM));
-                }
-                let key = other
-                    .strip_prefix("fieldCode:")
-                    .and_then(|i| i.parse::<usize>().ok())
-                    .and_then(|i| crate::templates::field_code_key(item, i))
-                    .ok_or(Error::Damaged("no one-time code"))?;
-                let totp = crate::totp::Totp::parse(key)?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                Some(totp.code_at(now))
-            }
-            other => other
-                .strip_prefix("field:")
-                .and_then(|i| i.parse::<usize>().ok())
-                .and_then(|i| item.fields.get(i))
-                .map(|f| f.value.as_str().to_owned()),
-        }
-        .map(zeroize::Zeroizing::new)
-        .ok_or(Error::Damaged("nothing to copy"))?;
-        Ok(secret)
+        let vault = self.vault.as_ref().ok_or(Error::Damaged("no such item"))?;
+        let item = vault.item(id).ok_or(Error::Damaged("no such item"))?;
+        item_value(vault, item, what, self.may_use(item))
     }
+}
+
+/// Whether `copy` copies `what` of `item` as plain text, not a secret: its
+/// username, and a card's or an identity's plain details. An account's and
+/// a local vault's (local/vault/values.rs) alike.
+pub(crate) fn copies_plain(item: &Item, what: &str) -> bool {
+    let plain_detail = item.details.iter().any(|d| d.key == what && !d.secret);
+    what == "username" || crate::vault::PLAIN_DETAILS.contains(&what) || plain_detail
+}
+
+/// One of an item's values, as `App::value` gives it, for an account and a
+/// local vault (local/vault/values.rs) alike: anything but the username only
+/// where the item's secrets may be used (`may_use`), and its current code
+/// only where codes show (codes.rs).
+pub(crate) fn item_value(
+    vault: &Vault,
+    item: &Item,
+    what: &str,
+    may_use: bool,
+) -> Result<zeroize::Zeroizing<String>> {
+    if what != "username" && !may_use {
+        return Err(Error::MasterPasswordFirst);
+    }
+    if what == "username" {
+        return Ok(zeroize::Zeroizing::new(
+            item.username.clone().unwrap_or_default(),
+        ));
+    }
+    if let Some(detail) = item.detail(what) {
+        return Ok(detail);
+    }
+    if let Some(detail) = item.details.iter().find(|d| d.key == what) {
+        return Ok(Zeroizing::new(detail.value.as_str().to_owned()));
+    }
+    let secret = match what {
+        "password" => item.password.as_ref().map(|p| p.as_str().to_owned()),
+        "notes" => item.notes.as_ref().map(|n| n.as_str().to_owned()),
+        "totp" => {
+            // Only where Premium or the item's organization gives codes
+            // (codes.rs): the key stays, for the editor.
+            if !vault.shows_code(item) {
+                return Err(Error::Refused(crate::codes::NEEDS_PREMIUM));
+            }
+            let totp = crate::totp::Totp::parse(
+                item.totp
+                    .as_deref()
+                    .ok_or(Error::Damaged("no one-time code"))?,
+            )?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some(totp.code_at(now))
+        }
+        // A template's one-time code field's current code
+        // (templates.rs), by the same rule as a login's.
+        other if other.starts_with("fieldCode:") => {
+            if !vault.shows_code(item) {
+                return Err(Error::Refused(crate::codes::NEEDS_PREMIUM));
+            }
+            let key = other
+                .strip_prefix("fieldCode:")
+                .and_then(|i| i.parse::<usize>().ok())
+                .and_then(|i| crate::templates::field_code_key(item, i))
+                .ok_or(Error::Damaged("no one-time code"))?;
+            let totp = crate::totp::Totp::parse(key)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some(totp.code_at(now))
+        }
+        other => other
+            .strip_prefix("field:")
+            .and_then(|i| i.parse::<usize>().ok())
+            .and_then(|i| item.fields.get(i))
+            .map(|f| f.value.as_str().to_owned()),
+    }
+    .map(zeroize::Zeroizing::new)
+    .ok_or(Error::Damaged("nothing to copy"))?;
+    Ok(secret)
 }
 
 /// Why making a passkey was refused when the site already has one of its

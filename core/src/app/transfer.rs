@@ -78,7 +78,8 @@ const KEEPS_ITEMS_OUT: Error = Error::Refused(
 
 const FORBIDDEN: Error =
     Error::Refused("an organization you're in doesn't let you export your own items");
-const CONFIRM_FIRST: Error = Error::Refused("type your master password first, then export");
+pub(crate) const CONFIRM_FIRST: Error =
+    Error::Refused("type your master password first, then export");
 const NOTHING_READ: Error = Error::Refused("choose a file to import first");
 const TOO_LARGE: Error = Error::Refused("that file is larger than PassBundle imports (100 MB)");
 const UNREADABLE: Error = Error::Refused(
