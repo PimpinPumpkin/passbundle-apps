@@ -1278,7 +1278,10 @@ pub struct Vault {
 
 struct Keyring {
     user: SymmetricKey,
-    private: PrivateKey,
+    /// The person's RSA private key, which opens organization keys: always
+    /// there for an account (`Vault::open` refuses a profile without one),
+    /// never for a local vault, which has no organizations (`open_local`).
+    private: Option<PrivateKey>,
     organizations: HashMap<String, SymmetricKey>,
 }
 
@@ -1329,13 +1332,24 @@ impl Vault {
         )?
         .decrypt(&user)?;
         let private = PrivateKey::from_pkcs8_der(&private_der)?;
+        Vault::open_with(sync, user, Some(private))
+    }
 
+    /// Opens a local vault's items (local/items.rs, which makes a sync of
+    /// its body), as `open` opens an account's, with no RSA private key: a
+    /// local vault has no organizations, so there's nothing for one to open,
+    /// and an item that names an organization is damaged.
+    pub fn open_local(sync: &Sync, user: SymmetricKey) -> Result<Vault> {
+        Vault::open_with(sync, user, None)
+    }
+
+    fn open_with(sync: &Sync, user: SymmetricKey, private: Option<PrivateKey>) -> Result<Vault> {
         let mut organizations = HashMap::new();
         let mut organization_keys = HashMap::new();
         for org in &sync.profile.organizations {
             organizations.insert(org.id.clone(), org.name.clone());
             // An organization whose key doesn't open leaves its items damaged, not the vault.
-            if let Some(key) = &org.key {
+            if let (Some(key), Some(private)) = (&org.key, &private) {
                 if let Ok(key) = EncString::parse(key)
                     .and_then(|e| private.decrypt(&e))
                     .and_then(|bytes| SymmetricKey::from_bytes(&bytes))
@@ -2084,9 +2098,14 @@ impl Vault {
         self.items.iter().find(|i| i.id == id)
     }
 
-    /// The person's public key, as SPKI DER, from their private key.
+    /// The person's public key, as SPKI DER, from their private key. An
+    /// account always has one; a local vault has none, and this is empty.
     pub fn public_key_der(&self) -> Vec<u8> {
-        self.keys.private.public_key_der()
+        self.keys
+            .private
+            .as_ref()
+            .map(PrivateKey::public_key_der)
+            .unwrap_or_default()
     }
 
     /// Items in use whose name, username, or websites contain every word of

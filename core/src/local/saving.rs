@@ -5,12 +5,14 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::time::Duration;
 
 use super::disk::{self, Folder, Kind};
 use super::folders::{
     look_at_names, FolderId, KeepError, Local, PreviousCopy, KEEPING, LOCK, PARTIAL, PREVIOUS,
     VAULT,
 };
+use super::read::read_header;
 use super::{Body, Checked, FileError, NewMasterPassword, Opened, Saved, Unlocked, MAC};
 use crate::crypto::SymmetricKey;
 
@@ -188,6 +190,54 @@ impl Kept {
         // 14.
         drop(lock);
         Ok(left)
+    }
+
+    /// Finishes what a new master password that stopped between steps 13
+    /// and 15 left: previous copies that open with the old password. Under
+    /// the lock, tried once, and only while `vault` is the file this process
+    /// last opened or saved (the same MAC, right under the key in memory),
+    /// so a process that still has an old key never deletes a copy under a
+    /// newer one. Each previous copy whose header's `key` isn't the vault's
+    /// is deleted, by its header alone; one whose header can't be read is
+    /// left, and so is every `damaged-<n>`. Gives the ones that couldn't be
+    /// deleted, or `None` when the lock was held or `vault` isn't the one in
+    /// memory: nothing was deleted, and the next opening tries again.
+    pub fn finish_new_password(&self) -> Result<Option<Vec<PreviousCopy>>, KeepError> {
+        let folder = self.local.vault_folder(&self.id, true)?;
+        may_take_lock()?;
+        let Some(lock) = folder.lock(LOCK, Duration::ZERO)? else {
+            return Ok(None);
+        };
+        look_at_names(&folder, false)?;
+        let on_disk = read_header(folder.read(VAULT)?).map_err(KeepError::OnDisk)?;
+        if on_disk.mac != self.mac || !on_disk.is_made_with(self.vault.user_key()) {
+            return Ok(None);
+        }
+        let ours = self.vault.wrapped_key();
+        let old: Vec<PreviousCopy> = PreviousCopy::ALL
+            .into_iter()
+            .filter(|copy| matches!(folder.kind(copy.name()), Ok(Kind::File)))
+            .filter(|copy| {
+                folder
+                    .read(copy.name())
+                    .ok()
+                    .and_then(|file| read_header(file).ok())
+                    .is_some_and(|other| other.header.key != *ours)
+            })
+            .collect();
+        if old.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut left: Vec<PreviousCopy> = old
+            .iter()
+            .copied()
+            .filter(|copy| folder.remove(copy.name()).is_err())
+            .collect();
+        if folder.flush(Some(VAULT)).is_err() {
+            left = old;
+        }
+        drop(lock);
+        Ok(Some(left))
     }
 
     /// Step 4, when the file on the disk isn't the one this process last

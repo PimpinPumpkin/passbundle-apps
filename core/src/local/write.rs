@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use super::keys::{body_key, header_mac, stretched, Os, Random};
 use super::read::{Checked, Opened};
 use super::{
-    AttachmentId, Body, FileError, Header, NewMasterPassword, Result, Settings, CHECKSUM, MAC,
-    MOST_BODY, MOST_HEADER, MOST_NUMBER, SIGNATURE, START, VERSION,
+    AttachmentId, Body, FileError, Header, MasterPassword, NewMasterPassword, Result, Settings,
+    CHECKSUM, MAC, MOST_BODY, MOST_HEADER, MOST_NUMBER, SIGNATURE, START, VERSION,
 };
 use crate::crypto::{EncString, FileToEncrypt, SymmetricKey};
 
@@ -173,6 +173,24 @@ impl Unlocked {
     /// The user key under the stretched master key, as the header has it.
     pub(super) fn wrapped_key(&self) -> &EncString {
         &self.key
+    }
+
+    /// Whether this is the vault's master password: it opens the header's
+    /// `key`, with the header's salt and KDF settings, as opening the file
+    /// does, to the user key in memory (compared in constant time). Nothing
+    /// is kept. `NoMemory` if the KDF can't have its memory.
+    pub(super) fn is_master_password(&self, password: &MasterPassword) -> Result<bool> {
+        let stretched = stretched(password, &self.salt, self.settings)?;
+        let Ok(opened) = self.key.decrypt(&stretched) else {
+            return Ok(false);
+        };
+        let ours = self.user_key.to_bytes();
+        Ok(opened.len() == ours.len()
+            && opened
+                .iter()
+                .zip(ours.iter())
+                .fold(0u8, |differ, (a, b)| differ | (a ^ b))
+                == 0)
     }
 
     /// The number of the next save, or `NoMoreSaves`. The count never wraps,

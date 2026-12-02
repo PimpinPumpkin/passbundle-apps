@@ -3,9 +3,10 @@
 //! file", "Opening one, in order", and "The master password"; vectors in
 //! tests/vectors/local-vault-v1.json, a copy of the meta repo's).
 //!
-//! This reads and writes the file, and keeps it on the disk ("Where it
-//! lives", "Saving without losing it"); the screens come later, and nothing
-//! a person can reach uses it yet.
+//! This reads and writes the file, keeps it on the disk ("Where it lives",
+//! "Saving without losing it"), and is a vault with no server ("A local
+//! vault in the core (piece 4)"); the screens come later, and nothing a
+//! person can reach uses it yet.
 //!
 //! - `password.rs`: the master password, in Unicode Normalization Form C.
 //! - `keys.rs`: the keys, and the KDF's settings. `memory.rs`: its memory.
@@ -19,18 +20,25 @@
 //! - `saving.rs`: a save, in the design's order, that can't lose the vault.
 //! - `disk.rs`: every file operation those make, on each system, and in
 //!   the unit tests a layer under each.
+//! - `vault.rs`: a local vault as the app uses one (piece 4): made, opened,
+//!   locked, deleted, and given a new master password, with its items and
+//!   folders. `edit.rs`: a change to its body, and the merge with another
+//!   process's save. `items.rs`: its items opened, and each one's text.
 
 mod body;
 mod change;
 mod disk;
+mod edit;
 mod folders;
 mod header;
+mod items;
 mod json;
 mod keys;
 pub(crate) mod memory;
 mod password;
 mod read;
 mod saving;
+mod vault;
 mod write;
 
 #[cfg(test)]
@@ -43,6 +51,7 @@ pub use keys::Settings;
 pub use password::{CantSet, MasterPassword, NewMasterPassword};
 pub use read::{Attachment, Checked, Opened};
 pub use saving::{Kept, Newer};
+pub use vault::{LocalError, LocalVault};
 pub use write::{write_backup, File, Saved, Unlocked};
 
 /// What a vault's file starts with, and the version this reads and writes.

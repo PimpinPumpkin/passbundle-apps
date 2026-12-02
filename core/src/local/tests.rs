@@ -5,9 +5,12 @@
 
 mod limits;
 mod links;
+mod merging;
 mod power;
 mod processes;
 mod saving;
+mod unknown;
+mod vault;
 mod vectors;
 
 use std::cell::Cell;
