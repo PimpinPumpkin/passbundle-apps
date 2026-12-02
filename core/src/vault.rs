@@ -1332,18 +1332,22 @@ impl Vault {
         )?
         .decrypt(&user)?;
         let private = PrivateKey::from_pkcs8_der(&private_der)?;
-        Vault::open_with(sync, user, Some(private))
+        Ok(Vault::open_with(sync, user, Some(private)))
     }
 
     /// Opens a local vault's items (local/items.rs, which makes a sync of
     /// its body), as `open` opens an account's, with no RSA private key: a
     /// local vault has no organizations, so there's nothing for one to open,
-    /// and an item that names an organization is damaged.
-    pub fn open_local(sync: &Sync, user: SymmetricKey) -> Result<Vault> {
+    /// and an item that names an organization is damaged. Nothing in it
+    /// fails as a whole: an item that doesn't open is damaged, and the rest
+    /// open.
+    pub fn open_local(sync: &Sync, user: SymmetricKey) -> Vault {
         Vault::open_with(sync, user, None)
     }
 
-    fn open_with(sync: &Sync, user: SymmetricKey, private: Option<PrivateKey>) -> Result<Vault> {
+    /// What `open` and `open_local` share, once the private key, if any, is
+    /// open: nothing here fails as a whole.
+    fn open_with(sync: &Sync, user: SymmetricKey, private: Option<PrivateKey>) -> Vault {
         let mut organizations = HashMap::new();
         let mut organization_keys = HashMap::new();
         for org in &sync.profile.organizations {
@@ -1462,7 +1466,7 @@ impl Vault {
             test_hooks::expire(&mut items);
         }
 
-        Ok(Vault {
+        Vault {
             user_id: sync.profile.id.clone(),
             email: sync.profile.email.clone(),
             premium: sync.profile.has_premium(),
@@ -1480,7 +1484,7 @@ impl Vault {
             keeps_items_out,
             hidden,
             keys,
-        })
+        }
     }
 
     /// Whether the item with this id is one an organization's "Remove card

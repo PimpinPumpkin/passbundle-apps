@@ -62,9 +62,7 @@ pub(super) fn opened(body: &Body, vault_id: &str, user_key: &SymmetricKey) -> Va
         sends: Vec::new(),
         policies: Value::Null,
     };
-    // Nothing in opening a vault with no organizations can fail as a whole:
-    // an item that doesn't open is damaged, and the rest open.
-    let mut vault = Vault::open_local(&sync, user_key.clone()).expect("a local vault opens");
+    let mut vault = Vault::open_local(&sync, user_key.clone());
     vault
         .damaged
         .extend(unread.into_iter().map(|id| DamagedItem {

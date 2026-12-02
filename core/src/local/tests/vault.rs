@@ -198,6 +198,16 @@ fn each_check_of_the_master_password_takes_it_composed_and_decomposed() {
     let mut edit = login("Asks", "second");
     edit.reprompt = Some(true);
     vault.save(Some(&id), &edit).unwrap();
+    // Locking forgets it, and the grant moves on, so an editor opened
+    // before never matches one given after.
+    let before = vault.grant();
+    vault.lock();
+    vault.unlock(&typed("composed")).unwrap();
+    assert!(!item_asks(&vault));
+    vault
+        .confirm_master_password(&id, &typed("composed"))
+        .unwrap();
+    assert!(vault.grant() > before + 1);
     // A vault made with the decomposed form opens with the composed one.
     let sandbox = Sandbox::new();
     let local = Local::in_app_folder(&sandbox.app());
@@ -695,6 +705,7 @@ fn copies_a_stopped_new_password_left_are_deleted_at_the_next_opening_and_never_
         panic!("not whole")
     };
     let (old_kept, _) = whole.open_with_key(&old_key).unwrap();
+    drop(whole);
     let (_, stopped) = layer::run(
         Plan {
             stop: Some((first_delete, When::Before)),
@@ -820,6 +831,10 @@ fn a_new_master_password_the_disk_didnt_confirm_is_the_one_in_use_and_its_old_co
     vault.save(None, &login("After", "pw")).unwrap();
     vault.lock();
     vault.unlock(NEW_COMPOSED.as_bytes()).unwrap();
+    let opened = vault.vault().unwrap();
+    assert!(opened.damaged.is_empty());
+    let names: Vec<&str> = opened.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["After", "Mail", "Note"]);
     // The copies under the old one are gone once it opens again.
     let dir = case.sandbox.vault_dir(&id);
     let ours = read_header(fs::File::open(dir.join("vault")).unwrap())

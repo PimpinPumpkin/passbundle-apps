@@ -70,6 +70,10 @@ pub struct LocalVault {
     open: Option<Open>,
     /// Wrong master passwords since it last opened, in memory.
     wrong_tries: u32,
+    /// Counts each time the master password is given for an item that asks
+    /// for it again, or forgotten (locking), as `App::grant` does: an editor
+    /// opened under one grant can't save under another.
+    grant: u64,
 }
 
 /// What's in memory while it's unlocked, all of it dropped (and wiped) when
@@ -83,8 +87,6 @@ struct Open {
     vault: Vault,
     /// The item the master password, asked for again, was given for.
     reprompted: Option<String>,
-    /// Counts each time `reprompted` is given or forgotten, as `App::grant`.
-    grant: u64,
     /// Previous copies that open with an old master password and couldn't
     /// be deleted.
     old_copies: Vec<PreviousCopy>,
@@ -230,6 +232,7 @@ impl LocalVault {
             id,
             open: None,
             wrong_tries: 0,
+            grant: 0,
         }
     }
 
@@ -318,14 +321,15 @@ impl LocalVault {
             body,
             vault,
             reprompted: None,
-            grant: 0,
             old_copies,
         });
     }
 
     /// Locks it: its keys, body, and items are dropped, each wiped.
     pub fn lock(&mut self) {
-        self.open = None;
+        if self.open.take().is_some() {
+            self.grant += 1;
+        }
     }
 
     /// Its user key, for the tests.
@@ -487,7 +491,7 @@ impl LocalVault {
 
     /// Which giving of the master password is current (`App::grant`).
     pub fn grant(&self) -> u64 {
-        self.open.as_ref().map_or(0, |open| open.grant)
+        self.grant
     }
 
     /// Checks the master password, in NFC, for an item that asks for it
@@ -500,7 +504,7 @@ impl LocalVault {
         self.check_master_password(typed)?;
         let open = self.open.as_mut().ok_or(LocalError::Locked)?;
         open.reprompted = Some(id.to_owned());
-        open.grant += 1;
+        self.grant += 1;
         Ok(())
     }
 

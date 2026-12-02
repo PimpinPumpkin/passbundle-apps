@@ -341,6 +341,15 @@ fn a_new_master_password_in_one_handle_locks_the_other_as_it_saves_and_the_other
     ));
     b.unlock(NEW_COMPOSED.as_bytes()).unwrap();
     assert_eq!(names(&b), ["Shared"]);
+    let (_sandbox, _local, mut a, mut b, _) = two_handles();
+    a.change_password(&typed("composed"), NEW_COMPOSED.as_bytes())
+        .unwrap();
+    assert_eq!(
+        b.change_password(&typed("composed"), THIRD.as_bytes()),
+        Err(LocalError::NewPassword)
+    );
+    assert!(!b.is_unlocked());
+    b.unlock(NEW_DECOMPOSED.as_bytes()).unwrap();
 
     // B saves first; A, which hasn't seen it, sets a new password on it.
     let (_sandbox, local2, mut a, mut b, _) = two_handles();
