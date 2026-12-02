@@ -25,6 +25,7 @@ import 'generator.dart';
 import 'glyphs.dart';
 import 'new_item.dart';
 import 'places.dart';
+import 'secret_copy.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -766,25 +767,30 @@ class _ItemEditorState extends State<ItemEditor> {
     onPressed: () => setState(() => hidden = !hidden),
   );
 
-  /// A text field for a detail; secrets are hidden until shown.
+  /// A text field for a detail; secrets are hidden until shown, and shown,
+  /// copy through the core (secret_copy.dart).
   Widget _detail(
     TextEditingController controller,
     String label, {
     bool secret = false,
     TextInputType? keyboard,
-  }) => TextField(
-    controller: controller,
-    obscureText: secret && hidden,
-    keyboardType: keyboard,
-    // A secret isn't learned or suggested by the keyboard, as the master
-    // password's field isn't.
-    enableSuggestions: !secret,
-    autocorrect: !secret,
-    enableIMEPersonalizedLearning: !secret,
-    decoration: labeledField(
-      context,
-      label,
-      suffix: secret ? _trailing([_showOrHide()]) : null,
+  }) => SecretCopy(
+    secret: secret,
+    child: TextField(
+      controller: controller,
+      obscureText: secret && hidden,
+      contextMenuBuilder: SecretCopy.menu,
+      keyboardType: keyboard,
+      // A secret isn't learned or suggested by the keyboard, as the master
+      // password's field isn't.
+      enableSuggestions: !secret,
+      autocorrect: !secret,
+      enableIMEPersonalizedLearning: !secret,
+      decoration: labeledField(
+        context,
+        label,
+        suffix: secret ? _trailing([_showOrHide()]) : null,
+      ),
     ),
   );
 
@@ -1016,50 +1022,55 @@ class _ItemEditorState extends State<ItemEditor> {
     } else {
       note = null;
     }
-    return TextField(
-      controller: f.value,
-      obscureText: f.hidden && hidden,
-      enableSuggestions: !f.hidden && f.typed == null,
-      autocorrect: !f.hidden && f.typed == null,
-      enableIMEPersonalizedLearning: !f.hidden,
-      keyboardType: switch (f.typed) {
-        'date' => TextInputType.datetime,
-        'url' => TextInputType.url,
-        'email' => TextInputType.emailAddress,
-        'phone' => TextInputType.phone,
-        'number' => const TextInputType.numberWithOptions(
-          signed: true,
-          decimal: true,
-        ),
-        _ => null,
-      },
-      onChanged: (_) => setState(() => expirationFieldChanged(f)),
-      decoration: labeledField(
-        context,
-        f.name.text,
-        hint: f.typed == 'date' ? 'Such as 2027-03-31' : null,
-        suffix: _trailing([
-          if (f.hidden) _showOrHide(),
-          if (f.typed == 'date')
-            IconButton(
-              tooltip: 'Pick a date for ${f.name.text}',
-              icon: Icon(
-                Icons.event_outlined,
-                size: 20,
-                color: context.colors.muted,
+    // A hidden field, shown, copies through the core (secret_copy.dart).
+    return SecretCopy(
+      secret: f.hidden,
+      child: TextField(
+        controller: f.value,
+        obscureText: f.hidden && hidden,
+        contextMenuBuilder: SecretCopy.menu,
+        enableSuggestions: !f.hidden && f.typed == null,
+        autocorrect: !f.hidden && f.typed == null,
+        enableIMEPersonalizedLearning: !f.hidden,
+        keyboardType: switch (f.typed) {
+          'date' => TextInputType.datetime,
+          'url' => TextInputType.url,
+          'email' => TextInputType.emailAddress,
+          'phone' => TextInputType.phone,
+          'number' => const TextInputType.numberWithOptions(
+            signed: true,
+            decimal: true,
+          ),
+          _ => null,
+        },
+        onChanged: (_) => setState(() => expirationFieldChanged(f)),
+        decoration: labeledField(
+          context,
+          f.name.text,
+          hint: f.typed == 'date' ? 'Such as 2027-03-31' : null,
+          suffix: _trailing([
+            if (f.hidden) _showOrHide(),
+            if (f.typed == 'date')
+              IconButton(
+                tooltip: 'Pick a date for ${f.name.text}',
+                icon: Icon(
+                  Icons.event_outlined,
+                  size: 20,
+                  color: context.colors.muted,
+                ),
+                onPressed: () async {
+                  final picked = await pickDate(f.value.text);
+                  if (picked == null || !mounted) return;
+                  setState(() {
+                    f.value.text = picked;
+                    expirationFieldChanged(f);
+                  });
+                },
               ),
-              onPressed: () async {
-                final picked = await pickDate(f.value.text);
-                if (picked == null || !mounted) return;
-                setState(() {
-                  f.value.text = picked;
-                  expirationFieldChanged(f);
-                });
-              },
-            ),
-          menu,
-        ]),
-      ).copyWith(helperText: problem ?? note, helperMaxLines: 3),
+            menu,
+          ]),
+        ).copyWith(helperText: problem ?? note, helperMaxLines: 3),
+      ),
     );
   }
 
@@ -1229,51 +1240,57 @@ class _ItemEditorState extends State<ItemEditor> {
                     decoration: labeledField(context, 'Username'),
                   ),
                   gap(),
-                  TextField(
-                    controller: password,
-                    obscureText: hidden,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    enableIMEPersonalizedLearning: false,
-                    decoration: labeledField(
-                      context,
-                      'Password',
-                      suffix: _trailing([
-                        _showOrHide(),
-                        IconButton(
-                          tooltip: 'Generate a password',
-                          icon: Glyph(
-                            Glyphs.generator,
-                            size: 20,
-                            color: c.muted,
+                  SecretCopy(
+                    child: TextField(
+                      controller: password,
+                      obscureText: hidden,
+                      contextMenuBuilder: SecretCopy.menu,
+                      enableSuggestions: false,
+                      autocorrect: false,
+                      enableIMEPersonalizedLearning: false,
+                      decoration: labeledField(
+                        context,
+                        'Password',
+                        suffix: _trailing([
+                          _showOrHide(),
+                          IconButton(
+                            tooltip: 'Generate a password',
+                            icon: Glyph(
+                              Glyphs.generator,
+                              size: 20,
+                              color: c.muted,
+                            ),
+                            onPressed: () async {
+                              final made = await openGenerator(
+                                context,
+                                widget.core,
+                              );
+                              if (made == null || !mounted) return;
+                              setState(() {
+                                password.text = made;
+                                hidden = false;
+                              });
+                            },
                           ),
-                          onPressed: () async {
-                            final made = await openGenerator(
-                              context,
-                              widget.core,
-                            );
-                            if (made == null || !mounted) return;
-                            setState(() {
-                              password.text = made;
-                              hidden = false;
-                            });
-                          },
-                        ),
-                      ]),
+                        ]),
+                      ),
                     ),
                   ),
                   gap(),
-                  TextField(
-                    controller: totp,
-                    obscureText: hidden,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    enableIMEPersonalizedLearning: false,
-                    decoration: labeledField(
-                      context,
-                      'One-time code secret (optional)',
-                      hint: 'Setup key or otpauth:// link',
-                      suffix: _trailing([_showOrHide()]),
+                  SecretCopy(
+                    child: TextField(
+                      controller: totp,
+                      obscureText: hidden,
+                      contextMenuBuilder: SecretCopy.menu,
+                      enableSuggestions: false,
+                      autocorrect: false,
+                      enableIMEPersonalizedLearning: false,
+                      decoration: labeledField(
+                        context,
+                        'One-time code secret (optional)',
+                        hint: 'Setup key or otpauth:// link',
+                        suffix: _trailing([_showOrHide()]),
+                      ),
                     ),
                   ),
                   const SectionHeading('Websites', padding: _heading),

@@ -1,7 +1,8 @@
 // The app on a real phone, an Android emulator, or an iPhone simulator
 // (docs/phones.md, "Order and tests"), with the real core: it opens the vault
 // kept in the app's own folder, unlocks it, copies a password straight from
-// the core to the clipboard through the app's Kotlin or Swift, locks, and
+// the core to the clipboard through the app's Kotlin or Swift (and, before
+// unlocking, part of the master password typed and shown), locks, and
 // checks certificates with the OS's own verifier. Run it with
 // tools/android-app-test.sh or tools/ios-app-test.sh, which make
 // fixtures.g.dart (the sample vault and a throwaway self-signed certificate).
@@ -162,6 +163,32 @@ void main() {
       declinedTheOffer();
       await tester.pumpWidget(const PassBundleApp());
       await pumpUntil(tester, find.text('Unlock PassBundle'));
+
+      // A shown master password's Copy (secret_copy.dart) goes the same
+      // way: the core keeps what's selected, and the app's Kotlin or Swift
+      // takes it from the core, once. Copy from the keyboard, as the field's
+      // menu does it too.
+      final field = find.byType(TextField);
+      await tester.enterText(field, 'not-a-real-password-14');
+      await tapWhenStill(tester, find.byTooltip('Show'));
+      final editable = tester.state<EditableTextState>(
+        find.descendant(of: field, matching: find.byType(EditableText)),
+      );
+      editable.userUpdateTextEditingValue(
+        editable.textEditingValue.copyWith(
+          selection: const TextSelection(baseOffset: 0, extentOffset: 7),
+        ),
+        SelectionChangedCause.toolbar,
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      Actions.invoke(
+        FocusManager.instance.primaryFocus!.context!,
+        CopySelectionTextIntent.copy,
+      );
+      await pumpUntil(tester, find.text('Copied. It clears in 30 seconds.'));
+      final typedCopied = await Clipboard.getData(Clipboard.kTextPlain);
+      expect(typedCopied?.text, 'not-a-r');
+      ScaffoldMessenger.of(tester.element(field)).removeCurrentSnackBar();
 
       await tester.enterText(find.byType(TextField), samplePassword);
       await unlockWhenStill(tester);

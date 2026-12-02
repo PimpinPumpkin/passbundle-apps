@@ -293,6 +293,8 @@ class Core {
   late final _icon = _lib.lookupFunction<_Str2, _Str2>('pb_icon');
   late final _testIcons = _lib.lookupFunction<_Str1, _Str1>('pb_test_icons');
   late final _keepGenerated = _lib.lookupFunction<_Str2, _Str2>('pb_keep_generated');
+  late final _copyTyped = _lib.lookupFunction<_Str2, _Str2>('pb_copy_typed');
+  late final _keepTyped = _lib.lookupFunction<_Str2, _Str2>('pb_keep_typed');
   late final _generatorHistory = _lib.lookupFunction<_Str1, _Str1>('pb_generator_history');
   late final _clearGeneratorHistory = _lib.lookupFunction<_Str1, _Str1>('pb_clear_generator_history');
   late final _appearance = _lib.lookupFunction<_Str0, _Str0>('pb_appearance');
@@ -1640,6 +1642,26 @@ class Core {
     );
     if (!kept.ok) return kept;
     return copy('', 'generated');
+  }
+
+  /// Copies what the person selected in a secret field they showed
+  /// (secret_copy.dart) as a secret, which clears in 30 seconds: the core
+  /// copies it and wipes it, and never puts it in the generator's history.
+  /// On a phone the core keeps it for the phone's own code, which takes it
+  /// from the core once, as [copyGenerated] has the generator's copied.
+  Future<Answer> copyTyped(String selected) async {
+    if (!isPhone) {
+      return Answer(
+        _with([account, selected], (p) => _answer(_copyTyped(p[0], p[1])))
+            as Map<String, dynamic>,
+      );
+    }
+    final kept = Answer(
+      _with([account, selected], (p) => _answer(_keepTyped(p[0], p[1])))
+          as Map<String, dynamic>,
+    );
+    if (!kept.ok) return kept;
+    return copy('', 'typed');
   }
 
   /// A password or passphrase from the generator that the person used in

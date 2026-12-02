@@ -45,6 +45,45 @@ class MainFlutterWindow: NSWindow {
     computer?.invokeMethod("settings", arguments: nil)
   }
 
+  /// The Edit menu's Cut and Copy (`sendCutAndCopyToTheApp`): the app does
+  /// what Command-X and Command-C do in the field or selection that has
+  /// the keyboard (`cut` and `copy` on passbundle/computer; app/lib/main.dart),
+  /// so a secret field the person showed copies through the core
+  /// (app/lib/secret_copy.dart). AppKit's own `cut:` and `copy:` would go to
+  /// Flutter's text input, an NSTextView holding the focused field's text,
+  /// a hidden field's too, which would put it on the pasteboard itself.
+  @objc func cutInApp(_ sender: Any?) {
+    editMenu("cut", or: #selector(NSText.cut(_:)), sender)
+  }
+
+  @objc func copyInApp(_ sender: Any?) {
+    editMenu("copy", or: #selector(NSText.copy(_:)), sender)
+  }
+
+  /// With another window in front (a save panel, an alert), Cut and Copy
+  /// do there what they always do.
+  private func editMenu(_ method: String, or standard: Selector, _ sender: Any?) {
+    guard NSApp.keyWindow === self else {
+      _ = NSApp.keyWindow?.firstResponder?.tryToPerform(standard, with: sender)
+      return
+    }
+    computer?.invokeMethod(method, arguments: nil)
+  }
+
+  /// Points the Edit menu's Cut and Copy at `cutInApp` and `copyInApp`,
+  /// which the menu finds through this window, as it finds Settings….
+  private func sendCutAndCopyToTheApp() {
+    for item in NSApp.mainMenu?.items ?? [] {
+      for entry in item.submenu?.items ?? [] {
+        switch entry.action {
+        case #selector(NSText.cut(_:)): entry.action = #selector(cutInApp(_:))
+        case #selector(NSText.copy(_:)): entry.action = #selector(copyInApp(_:))
+        default: break
+        }
+      }
+    }
+  }
+
   override func awakeFromNib() {
     // Out of screenshots, screen recordings, and screen sharing from the
     // start; the app lets it in only if the person allowed that in Settings
@@ -79,6 +118,8 @@ class MainFlutterWindow: NSWindow {
       computer.invokeMethod("sleeping", arguments: nil)
     }
     self.computer = computer
+    // Once the menu is loaded with the rest of MainMenu.xib.
+    DispatchQueue.main.async { [weak self] in self?.sendCutAndCopyToTheApp() }
 
     let messenger = flutterViewController.engine.binaryMessenger
     let updates = FlutterMethodChannel(name: "passbundle/updates", binaryMessenger: messenger)
