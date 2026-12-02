@@ -116,7 +116,8 @@ pub fn stand_in_with(
 }
 
 /// `stand_in_with`, asking `answer` first: a status and body for a method
-/// and path, or None to answer as it would have.
+/// and path, or None to answer as it would have. A redirect (3xx) goes to
+/// its body's `location`.
 pub fn stand_in_answering(
     refuse: Vec<(&'static str, &'static str)>,
     archived: &[&str],
@@ -216,7 +217,12 @@ fn serve(
                 )
         };
         if let Some((status, body)) = first(&method, &path) {
-            let _ = request.respond(json(status, body.to_string()));
+            let mut answer = json(status, body.to_string());
+            // A redirect, to where its answer says.
+            if let Some(to) = body["location"].as_str().filter(|_| status / 100 == 3) {
+                answer.add_header(tiny_http::Header::from_bytes("Location", to).unwrap());
+            }
+            let _ = request.respond(answer);
             continue;
         }
         if let Some((_, words)) = refuse.iter().find(|(p, _)| path.starts_with(p)) {

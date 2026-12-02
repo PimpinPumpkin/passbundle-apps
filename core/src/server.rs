@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::crypto::{EncString, SymmetricKey};
 use crate::error::{BadAddress, Error, NoNewAccounts, Result};
 use crate::kdf::{normalize_email, Kdf, MasterKey, Prelogin};
-use crate::net::{self, RootCerts};
+use crate::net::{self, http, RootCerts};
 use crate::new_device::{self, Held};
 use crate::sso;
 use crate::two_step::Offer;
@@ -408,23 +408,30 @@ pub struct Download {
 
 impl Download {
     /// The file, still encrypted, up to the largest upstream takes. The
-    /// whole download may take up to half an hour, not the 30 seconds other
-    /// calls get; connecting and the server's first answer still get those.
+    /// file itself may take up to half an hour to come, not the 30 seconds
+    /// other calls get; each step before it (looking up the name,
+    /// connecting, sending the request, and the answer starting) still gets
+    /// those. A redirect isn't followed: it's `Redirected`.
     pub fn fetch(&self) -> Result<Vec<u8>> {
         let mut response = self
             .agent
             .get(&self.url)
             .config()
             .timeout_global(None)
+            .timeout_resolve(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_send_request(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_recv_body(Some(ATTACHMENT_TIME))
             .build()
             .call()
             .map_err(|e| Error::unreached(&self.url, &e))?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(Error::Status(status));
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(Error::Redirected(crate::error::host_of(&self.url)));
+        }
+        if !status.is_success() {
+            return Err(Error::Status(status.as_u16()));
         }
         response
             .body_mut()
@@ -494,9 +501,11 @@ impl std::io::Read for FormBody<'_> {
 impl Upload {
     /// Sends the encrypted file. `sent` hears how many of its bytes have
     /// gone, and stops the upload by answering false (`Error::Canceled`).
-    /// The file may take up to half an hour to go, as a download may; the
-    /// server's refusal comes back in plain words (`file_refusal`, or
-    /// `send_file_refusal` for a file Send's).
+    /// The file may take up to half an hour to go, as a download may, and
+    /// each step before it (looking up the name, connecting, sending the
+    /// request) 30 seconds, as other calls; the server's refusal comes back
+    /// in plain words (`file_refusal`, or `send_file_refusal` for a file
+    /// Send's). A redirect isn't followed: it's `Redirected`.
     pub fn send(&self, file: &[u8], sent: &mut dyn FnMut(u64) -> bool) -> Result<()> {
         let boundary = format!("PassBundle-{}", uuid::Uuid::new_v4().simple());
         let head = format!(
@@ -525,6 +534,7 @@ impl Upload {
             .header("Content-Length", length.to_string())
             .config()
             .timeout_global(None)
+            .timeout_resolve(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_send_request(Some(Duration::from_secs(30)))
             .timeout_send_body(Some(ATTACHMENT_TIME))
@@ -539,6 +549,9 @@ impl Upload {
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(());
+        }
+        if response.status().is_redirection() {
+            return Err(Error::Redirected(crate::error::host_of(&self.url)));
         }
         let text = response.body_mut().read_to_string().unwrap_or_default();
         let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -610,7 +623,8 @@ fn path_id(id: &str) -> Result<&str> {
     }
 }
 
-/// Whether a URL may be used: HTTPS anywhere, or plain HTTP to this computer only.
+/// Whether a URL may be used: HTTPS anywhere, or plain HTTP to this
+/// computer only (`net::this_computer`, which also keeps a proxy from it).
 fn allowed(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
@@ -629,7 +643,29 @@ fn allowed(url: &str) -> bool {
     } else {
         host.split(':').next()
     };
-    matches!(host, Some("localhost" | "127.0.0.1" | "::1"))
+    host.is_some_and(net::this_computer)
+}
+
+/// Where a redirect from `base` points, when that's an HTTPS address the
+/// person could enter instead (docs/core.md, "Checking a server"):
+/// `https://` and its host, with its port if it names one, and nothing else
+/// of it. None for anything else: plain HTTP, an address that isn't whole,
+/// or the same server.
+fn moved_to(location: Option<&str>, base: &str) -> Option<String> {
+    let uri = location?.trim().parse::<http::Uri>().ok()?;
+    if !uri.scheme_str()?.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = uri
+        .host()
+        .filter(|host| !host.is_empty() && host.len() <= 253)?;
+    let to = match uri.port_u16() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let same =
+        base.starts_with("https://") && crate::error::host_of(base).eq_ignore_ascii_case(&to);
+    (!same).then(|| format!("https://{to}"))
 }
 
 /// The server's message from an error answer, in the shapes it uses.
@@ -815,9 +851,9 @@ impl Server {
         if host.is_empty() || host.contains(char::is_whitespace) {
             return Err(Error::BadAddress(BadAddress::NotAnAddress));
         }
-        // A server reached over HTTPS is only ever left for HTTPS: no
-        // redirect, or link it gives, goes to plain HTTP. (Plain HTTP is
-        // only for a server on this computer, `allowed`.)
+        // A server reached over HTTPS is only ever left for HTTPS: no link
+        // it gives goes to plain HTTP, and no redirect is followed at all.
+        // (Plain HTTP is only for a server on this computer, `allowed`.)
         let agent = net::account_server(base.starts_with("https://"), roots);
         Ok(Server {
             base,
@@ -831,11 +867,45 @@ impl Server {
     }
 
     /// Reads an answer: the body on success, the server's words otherwise.
+    /// A redirect isn't followed (net.rs): whatever the call, it's
+    /// `Redirected`, and nothing more is sent.
     fn answer(
         &self,
-        response: std::result::Result<net::http::Response<net::Body>, net::Error>,
+        response: std::result::Result<http::Response<net::Body>, net::Error>,
     ) -> Result<(u16, Value)> {
-        let mut response = response.map_err(|e| Error::unreached(&self.base, &e))?;
+        let response = response.map_err(|e| Error::unreached(&self.base, &e))?;
+        if response.status().is_redirection() {
+            return Err(Error::Redirected(crate::error::host_of(&self.base)));
+        }
+        self.read(response)
+    }
+
+    /// `answer`, for the first thing asked of an address (`check`,
+    /// `prelogin`): a redirect means there's no PassBundle server at it, and
+    /// where it points, when that's another HTTPS address, is said for the
+    /// person to enter (`Moved`). It's never followed.
+    fn answer_first(
+        &self,
+        response: std::result::Result<http::Response<net::Body>, net::Error>,
+    ) -> Result<(u16, Value)> {
+        let response = response.map_err(|e| Error::unreached(&self.base, &e))?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("Location")
+                .and_then(|to| to.to_str().ok());
+            return Err(match moved_to(location, &self.base) {
+                Some(to) => Error::Moved {
+                    host: crate::error::host_of(&self.base),
+                    to,
+                },
+                None => self.not_a_server(),
+            });
+        }
+        self.read(response)
+    }
+
+    fn read(&self, mut response: http::Response<net::Body>) -> Result<(u16, Value)> {
         let status = response.status().as_u16();
         let text = response
             .body_mut()
@@ -863,7 +933,7 @@ impl Server {
     /// page, a page that isn't there, an answer that isn't the server's),
     /// is said to be one (`NotAServer`), never quoted.
     pub fn prelogin(&self, email: &str) -> Result<Prelogin> {
-        let (status, body) = self.answer(
+        let (status, body) = self.answer_first(
             self.agent
                 .post(self.url("/identity/accounts/prelogin"))
                 .send_json(json!({ "email": normalize_email(email) })),
@@ -885,8 +955,9 @@ impl Server {
     /// anything is sent to it (docs/core.md, "Checking a server"): its
     /// configuration, which every upstream server gives without signing
     /// in, as JSON with its version. A web page, a missing page, or
-    /// anything else is `NotAServer`; a server that can't be reached says
-    /// why (`Network`).
+    /// anything else is `NotAServer`; a redirect to another HTTPS address
+    /// says where, never following it (`Moved`); a server that can't be
+    /// reached says why (`Network`).
     pub fn check(&self) -> Result<()> {
         self.takes_new_accounts().map(|_| ())
     }
@@ -895,7 +966,7 @@ impl Server {
     /// (`takes_new_accounts`): the sign-in screen offers making one unless
     /// the server says it takes none.
     pub fn takes_new_accounts(&self) -> Result<Option<bool>> {
-        let (status, body) = self.answer(
+        let (status, body) = self.answer_first(
             self.agent
                 .get(self.url("/api/config"))
                 .config()
@@ -1926,8 +1997,9 @@ impl Server {
 
     /// Where an attachment's file is: the server says, and it's fetched from
     /// there without the session's token, only from the server's own address
-    /// or over HTTPS. Fetching it needs nothing else of the server or the
-    /// session, so it can happen while the app does other things.
+    /// or over HTTPS, and only from there: a redirect isn't followed. Fetching
+    /// it needs nothing else of the server or the session, so it can happen
+    /// while the app does other things.
     pub fn attachment_download(
         &self,
         session: &mut Session,
@@ -3599,14 +3671,28 @@ mod tests {
         for ok in [
             "https://vault.example.test",
             "http://localhost:8000",
+            "http://LocalHost:8000",
+            "http://localhost.:8000",
+            "http://vault.localhost:8000",
             "http://127.0.0.1:8591/",
+            "http://127.0.0.2:8591/",
+            "http://127.255.255.254",
             "http://[::1]:80",
+            "http://[::ffff:127.0.0.1]:80",
         ] {
             assert!(allowed(ok), "{ok}");
         }
         for refused in [
             "http://vault.example.test",
             "http://127.0.0.1.example.test",
+            "http://localhost.example.test",
+            "http://vault.localhost.example.test",
+            "http://notlocalhost",
+            "http://128.0.0.1",
+            "http://126.255.255.255",
+            "http://0.0.0.0",
+            "http://[::2]",
+            "http://[::ffff:10.0.0.5]",
             "ftp://localhost",
             "localhost:8000",
             "http://10.0.0.5",
@@ -3617,6 +3703,132 @@ mod tests {
             assert!(!allowed(refused), "{refused}");
         }
         assert!(Server::new("http://vault.example.test", Device::this_one("x")).is_err());
+    }
+
+    #[test]
+    fn a_redirect_says_where_only_when_its_another_https_address() {
+        let base = "https://old.example.test";
+        let moved = |to: &str| moved_to(Some(to), base);
+        assert_eq!(
+            moved("https://new.example.test/api/config"),
+            Some("https://new.example.test".into())
+        );
+        // Its port, and nothing else of it: no name or password, path, or
+        // query.
+        assert_eq!(
+            moved("HTTPS://ana:secret@new.example.test:8443/vault/api/config?token=x#y"),
+            Some("https://new.example.test:8443".into())
+        );
+        assert_eq!(
+            moved("https://[2001:db8::1]/"),
+            Some("https://[2001:db8::1]".into())
+        );
+        // Plain HTTP, an address that isn't whole, the same server, or no
+        // address at all: nothing to enter instead.
+        for none in [
+            "http://new.example.test/api/config",
+            "/api/config",
+            "//new.example.test/api/config",
+            "new.example.test",
+            "https://old.example.test/vault/api/config",
+            "https://OLD.example.test",
+            "ftp://new.example.test",
+            "https://",
+            "https://new example.test",
+            "",
+        ] {
+            assert_eq!(moved(none), None, "{none}");
+        }
+        assert_eq!(moved_to(None, base), None);
+        // A server on this computer over plain HTTP may point to its HTTPS.
+        assert_eq!(
+            moved_to(Some("https://localhost:8443/"), "http://localhost:8443"),
+            Some("https://localhost:8443".into())
+        );
+    }
+
+    #[test]
+    fn a_redirect_is_never_followed_and_says_so() {
+        // Where each redirect points: nothing may reach it.
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let to = format!("http://{}/elsewhere", elsewhere.local_addr().unwrap());
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let redirect = |to: &str| answer(status, &format!("Location: {to}\r\n"), b"");
+            let (url, served) = answering(vec![
+                redirect(&to),
+                redirect("https://new.example.test/api/config"),
+                redirect(&to),
+                redirect("https://new.example.test/identity/accounts/prelogin"),
+                redirect(&to),
+                redirect(&to),
+                redirect(&to),
+            ]);
+            let host = url.trim_start_matches("http://").to_owned();
+            let server = Server::new(&url, Device::this_one("device-1")).unwrap();
+
+            // Checking a server: no PassBundle server here, and where it
+            // points when that's an HTTPS address to enter instead.
+            assert_eq!(server.check(), Err(Error::NotAServer(host.clone())));
+            let moved = server.check().unwrap_err();
+            assert_eq!(
+                moved,
+                Error::Moved {
+                    host: host.clone(),
+                    to: "https://new.example.test".into(),
+                }
+            );
+            assert!(moved.about_the_server() && !moved.offline());
+            // The same for signing in, whose first call checks it.
+            assert_eq!(
+                server.prelogin("ana@example.test"),
+                Err(Error::NotAServer(host.clone()))
+            );
+            assert!(matches!(
+                server.prelogin("ana@example.test"),
+                Err(Error::Moved { .. })
+            ));
+            // Anything else fails, with the email and device id the known
+            // device check sends going nowhere else.
+            let redirected = Err(Error::Redirected(host.clone()));
+            assert_eq!(
+                server.known_device("ana@example.test").map(|_| ()),
+                redirected
+            );
+            let download = Download {
+                agent: server.agent.clone(),
+                url: format!("{url}/attachments/file-1"),
+            };
+            assert_eq!(download.fetch().map(|_| ()), redirected);
+            let upload = Upload {
+                agent: server.agent.clone(),
+                url: format!("{url}/api/ciphers/cipher-1/attachment/file-1"),
+                auth: Zeroizing::new("Bearer a.b.c".into()),
+                file_name: "2.a|b|c".into(),
+                refusal: file_refusal,
+            };
+            assert_eq!(upload.send(b"file", &mut |_| true), redirected);
+            assert_eq!(
+                served.join().unwrap(),
+                [
+                    "/api/config",
+                    "/api/config",
+                    "/identity/accounts/prelogin",
+                    "/identity/accounts/prelogin",
+                    "/api/devices/knowndevice",
+                    "/attachments/file-1",
+                    "/api/ciphers/cipher-1/attachment/file-1",
+                ],
+                "{status}"
+            );
+            assert!(elsewhere.accept().is_err(), "{status}");
+        }
     }
 
     /// A request whole: its head as text, and its body's bytes.

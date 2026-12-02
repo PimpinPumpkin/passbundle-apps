@@ -2,21 +2,27 @@
 //! network"): an account signs in, syncs, and makes every kind of request
 //! the core can make to its server, and each is written down with its
 //! purpose. Without that, an empty record from a local vault would prove
-//! nothing. Only with the test-hooks feature. Every test here holds a
-//! recorder while it uses the network, as a recorder is the whole program's.
+//! nothing. The same requests, redirected, go nowhere else, and a file's
+//! transfer has a limit on every step. Only with the test-hooks feature.
+//! Every test here holds a recorder while it uses the network, as a
+//! recorder is the whole program's.
 #![cfg(all(
     feature = "test-hooks",
     not(any(target_os = "android", target_os = "ios"))
 ))]
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use passbundle_core::app::{App, Step as SignInStep};
 use passbundle_core::asset_links;
 use passbundle_core::crypto::EncString;
+use passbundle_core::error::Error;
 use passbundle_core::health::OwnCounts;
-use passbundle_core::net::recorder::{Contact, Mode, Recorder, Step};
+use passbundle_core::kdf::Prelogin;
+use passbundle_core::net::recorder::{Contact, Limit, Mode, Recorder, Step, Wait};
 use passbundle_core::net::Purpose;
 use passbundle_core::secrets::MemorySecretStore;
 use passbundle_core::server::{Device, Server, Session, SignIn};
@@ -392,4 +398,421 @@ fn an_accounts_requests_are_refused_and_still_written_down() {
     assert!(app.value(MAIL, "password").is_ok());
     assert_eq!(network.contacts(), []);
     assert_eq!(asked(&log), [] as [String; 0]);
+}
+
+/// Every request `call_everything` and the sign-ins make, to a server that
+/// sends each one elsewhere: none is followed, and each says so. What
+/// starts a file's transfer is answered, so the file is asked for and sent
+/// too.
+#[test]
+fn no_request_an_account_makes_follows_a_redirect() {
+    let v = core_vectors();
+    let password = v["account"]["password"].as_str().unwrap();
+    let held = json!({ "KeykeeperNewDeviceCheck": {
+        "id": "check-1", "number": "42", "status": "waiting", "token": "0123456789abcdefghijkl",
+    }});
+    let second = json!({
+        "TwoFactorProviders": ["1"], "TwoFactorProviders2": { "1": { "Email": "a***@example.test" } },
+    });
+    let network = Recorder::start(Mode::Record);
+
+    // Where every redirect points, which hears nothing.
+    let (elsewhere, never) =
+        stand_in::stand_in_answering(vec![], &[], |_, _| Some((200, json!({}))));
+    // A session, and sign-ins waiting for approval and for a code, from
+    // stand-ins that answer them.
+    let (url, _) = stand_in::stand_in_answering(vec![], &[], answers);
+    let mut session = signed_in(&Server::new(&url, Device::this_one("d")).unwrap(), password);
+    let (url, _) = stand_in::stand_in_answering(vec![], &[], signing_in(held));
+    let Ok(SignIn::NeedsApproval(mut approval)) = Server::new(&url, Device::this_one("d"))
+        .unwrap()
+        .sign_in(EMAIL, password)
+    else {
+        panic!("the stand-in holds it");
+    };
+    let (url, _) = stand_in::stand_in_answering(vec![], &[], signing_in(second));
+    let Ok(SignIn::NeedsTwoFactor(code)) = Server::new(&url, Device::this_one("d"))
+        .unwrap()
+        .sign_in(EMAIL, password)
+    else {
+        panic!("the stand-in asks for a second step");
+    };
+    network.take();
+
+    let kinds = [301, 302, 303, 307, 308];
+    let next = AtomicUsize::new(0);
+    let to = format!("{elsewhere}/elsewhere");
+    let (url, log) = stand_in::stand_in_answering(vec![], &[], move |method, path| {
+        let starts = (method == "GET" && path.ends_with("/attachment/file-1"))
+            || path.ends_with("/attachment/v2")
+            || path == "/api/sends/file/v2";
+        if starts {
+            return answers(method, path);
+        }
+        let kind = kinds[next.fetch_add(1, Ordering::SeqCst) % kinds.len()];
+        Some((kind, json!({ "location": to })))
+    });
+    let host = url.trim_start_matches("http://").to_owned();
+    let server = Server::new(&url, Device::this_one("d")).unwrap();
+    let redirected = |what: &str, result: Result<(), Error>| {
+        assert_eq!(result, Err(Error::Redirected(host.clone())), "{what}");
+    };
+
+    // The first thing asked of an address: there's no PassBundle server
+    // there. Plain HTTP elsewhere isn't said.
+    let not_a_server = Err(Error::NotAServer(host.clone()));
+    assert_eq!(server.check(), not_a_server);
+    assert_eq!(server.prelogin(EMAIL).map(|_| ()), not_a_server);
+    assert_eq!(server.sign_in(EMAIL, password).map(|_| ()), not_a_server);
+
+    let prelogin: Prelogin =
+        serde_json::from_value(v["account"]["pbkdf2"]["prelogin"].clone()).unwrap();
+    let account = NewAccount::make("new@example.test", None, password, None).unwrap();
+    let some = || "thing-1".to_owned();
+    let token = session.access_token.clone();
+    redirected(
+        "sign in",
+        server.sign_in_with(&prelogin, EMAIL, password).map(|_| ()),
+    );
+    redirected("register", server.register(&account));
+    redirected(
+        "finish",
+        server
+            .raw_post("/identity/accounts/register/finish", json!({}))
+            .map(|_| ()),
+    );
+    redirected("hint", server.password_hint(EMAIL).map(|_| ()));
+    redirected("sso", server.sso_identifier_for(EMAIL).map(|_| ()));
+    redirected("prevalidate", server.sso_prevalidate("acme"));
+    redirected("known device", server.known_device(EMAIL).map(|_| ()));
+    redirected(
+        "ask",
+        server.ask_to_sign_in(EMAIL, "key", "code").map(|_| ()),
+    );
+    redirected(
+        "answer",
+        server.sign_in_answer("request-1", "code").map(|_| ()),
+    );
+    redirected("approval", server.new_device_status(&mut approval));
+    redirected("approval email", server.new_device_email(&mut approval));
+    redirected("email code", server.send_email_code(&code));
+    redirected("refresh", server.refresh(&mut session));
+
+    redirected("sync", server.sync(&mut session).map(|_| ()));
+    redirected("settings", server.settings(&mut session).map(|_| ()));
+    redirected(
+        "save settings",
+        server.save_settings(&mut session, "2.a|b|c").map(|_| ()),
+    );
+    redirected(
+        "health seen",
+        server.own_health_seen_by(&mut session).map(|_| ()),
+    );
+    let counts = OwnCounts {
+        logins: 1,
+        weak: 0,
+        reused: 0,
+    };
+    redirected(
+        "health",
+        server.report_own_health(&mut session, &counts).map(|_| ()),
+    );
+    redirected("nudge", server.two_step_nudge(&mut session).map(|_| ()));
+    redirected(
+        "dismiss",
+        server.dismiss_two_step_nudge(&mut session).map(|_| ()),
+    );
+    redirected(
+        "org keys",
+        server.organization_keys(&mut session, ORG).map(|_| ()),
+    );
+    let wrapped = v["keys"]["encryptedOrganizationKey"].clone();
+    let wrapped = EncString::parse(wrapped.as_str().unwrap()).unwrap();
+    redirected(
+        "enroll",
+        server
+            .enroll_in_recovery(&mut session, ORG, "user-1", &wrapped)
+            .map(|_| ()),
+    );
+    redirected(
+        "save",
+        server
+            .save_item(&mut session, None, json!({}), &[])
+            .map(|_| ()),
+    );
+    redirected(
+        "save org",
+        server
+            .save_item(&mut session, None, json!({ "organizationId": ORG }), &[])
+            .map(|_| ()),
+    );
+    redirected(
+        "edit",
+        server
+            .save_item(&mut session, Some(MAIL), json!({}), &[])
+            .map(|_| ()),
+    );
+    redirected(
+        "import",
+        server.import_items(&mut session, &[], &[], &[]).map(|_| ()),
+    );
+    redirected(
+        "import org",
+        server
+            .import_organization_items(&mut session, ORG, &[], "folder-1", "2.a|b|c")
+            .map(|_| ()),
+    );
+    redirected(
+        "collections",
+        server
+            .set_item_collections(&mut session, MAIL, &[some()])
+            .map(|_| ()),
+    );
+    redirected(
+        "favorite",
+        server
+            .set_favorite(&mut session, MAIL, None, true)
+            .map(|_| ()),
+    );
+    redirected(
+        "archive",
+        server.set_archived(&mut session, MAIL, true).map(|_| ()),
+    );
+    redirected(
+        "unarchive",
+        server.set_archived(&mut session, MAIL, false).map(|_| ()),
+    );
+    redirected(
+        "history",
+        server.item_history(&mut session, MAIL).map(|_| ()),
+    );
+    redirected(
+        "version",
+        server.delete_history(&mut session, MAIL, Some("version-1")),
+    );
+    redirected(
+        "all history",
+        server.delete_history(&mut session, MAIL, None),
+    );
+    redirected("trash", server.trash_item(&mut session, MAIL).map(|_| ()));
+    redirected(
+        "trash some",
+        server.trash_items(&mut session, &[some()]).map(|_| ()),
+    );
+    redirected(
+        "restore",
+        server.restore_items(&mut session, &[some()]).map(|_| ()),
+    );
+    redirected(
+        "delete",
+        server.delete_items(&mut session, &[some()]).map(|_| ()),
+    );
+    redirected(
+        "archive some",
+        server
+            .archive_items(&mut session, &[some()], true)
+            .map(|_| ()),
+    );
+    redirected(
+        "unarchive some",
+        server
+            .archive_items(&mut session, &[some()], false)
+            .map(|_| ()),
+    );
+    redirected(
+        "move",
+        server.move_items(&mut session, &[some()], None).map(|_| ()),
+    );
+    redirected(
+        "shared folder",
+        server
+            .create_collection(&mut session, ORG, "2.a|b|c")
+            .map(|_| ()),
+    );
+    redirected(
+        "folder",
+        server.create_folder(&mut session, "2.a|b|c").map(|_| ()),
+    );
+    redirected(
+        "rename",
+        server.rename_folder(&mut session, "folder-1", "2.a|b|c"),
+    );
+    redirected(
+        "delete folder",
+        server.delete_folder(&mut session, "folder-1"),
+    );
+    // A redirect is no icon and no change-password page, as before.
+    assert_eq!(server.icon("site.example.test"), Ok(None));
+    assert_eq!(
+        server.change_password_uri("https://site.example.test", "site.example.test"),
+        Ok(None)
+    );
+
+    // A file: where it is is answered, and the file itself is redirected.
+    redirected(
+        "attachment",
+        server.attachment(&mut session, MAIL, "file-1").map(|_| ()),
+    );
+    let (_, upload) = server
+        .start_attachment(&mut session, MAIL, "2.a|b|c", "2.a|b|c", 4)
+        .unwrap();
+    redirected("upload", upload.send(b"file", &mut |_| true));
+    redirected(
+        "delete attachment",
+        server.delete_attachment(&mut session, MAIL, "file-1"),
+    );
+    redirected(
+        "send",
+        server.create_send(&mut session, json!({})).map(|_| ()),
+    );
+    let file = json!({ "file": { "fileName": "2.a|b|c" } });
+    let (_, upload) = server.start_file_send(&mut session, file, 4).unwrap();
+    redirected("file send", upload.send(b"file", &mut |_| true));
+    redirected(
+        "edit send",
+        server
+            .update_send(&mut session, "send-1", json!({}))
+            .map(|_| ()),
+    );
+    redirected(
+        "send password",
+        server
+            .remove_send_password(&mut session, "send-1")
+            .map(|_| ()),
+    );
+    redirected("delete send", server.delete_send(&mut session, "send-1"));
+
+    redirected("push", server.push_settings(&token).map(|_| ()));
+    redirected(
+        "register push",
+        server
+            .register_push(&token, "https://push.example.test", "key", "auth")
+            .map(|_| ()),
+    );
+    redirected("unregister push", server.unregister_push(&token));
+    redirected(
+        "requests",
+        server.pending_sign_in_requests(&token).map(|_| ()),
+    );
+    redirected(
+        "request",
+        server
+            .sign_in_request(&mut session, "request-1")
+            .map(|_| ()),
+    );
+    redirected(
+        "answer request",
+        server
+            .answer_sign_in_request(&mut session, "request-1", None)
+            .map(|_| ()),
+    );
+    redirected(
+        "new devices",
+        server.waiting_new_devices(&token).map(|_| ()),
+    );
+    redirected(
+        "approve",
+        server
+            .answer_new_device(&mut session, "check-1", Some("42"))
+            .map(|_| ()),
+    );
+    redirected(
+        "deny",
+        server
+            .answer_new_device(&mut session, "check-1", None)
+            .map(|_| ()),
+    );
+
+    // Each was asked once of the server, and nothing went elsewhere.
+    assert_eq!(asked(&never), [] as [String; 0]);
+    let requests = asked(&log);
+    assert_eq!(
+        network.take(),
+        vec![here(&url, Purpose::AccountServer); requests.len()]
+    );
+    // Every path in server.rs was asked: a new one fails here until it is.
+    let paths = paths();
+    let covered: BTreeSet<_> = requests
+        .iter()
+        .filter_map(|asked| path_of(asked, &paths))
+        .collect();
+    let missed: Vec<String> = paths
+        .difference(&covered)
+        .map(|path| path.join("/"))
+        .collect();
+    assert_eq!(
+        missed,
+        [] as [String; 0],
+        "in server.rs, but not asked here"
+    );
+}
+
+/// A file's download and upload give each step a limit, so a server or
+/// network that stops answering can't hold one forever: looking up the
+/// name, connecting, sending the request, and waiting for the answer to
+/// start. The file itself, still coming or going, has half an hour, and
+/// nothing over the whole transfer cuts it off sooner.
+#[test]
+fn a_files_transfer_has_a_limit_on_every_step() {
+    let v = core_vectors();
+    let password = v["account"]["password"].as_str().unwrap();
+    let network = Recorder::start(Mode::Record);
+    // A file large enough to come in pieces, each read under its limit.
+    let (url, _) = stand_in::stand_in_answering(vec![], &[], |method, path| match path {
+        "/files/file-1" => Some((200, json!("file".repeat(1 << 20)))),
+        _ => answers(method, path),
+    });
+    // By name, so there's a lookup.
+    let url = url.replace("127.0.0.1", "localhost");
+    let server = Server::new(&url, Device::this_one("d")).unwrap();
+    let mut session = signed_in(&server, password);
+    let download = server
+        .attachment_download(&mut session, MAIL, "file-1")
+        .unwrap();
+    let (_, upload) = server
+        .start_attachment(&mut session, MAIL, "2.a|b|c", "2.a|b|c", 4)
+        .unwrap();
+    network.take_limits();
+
+    let at_most = |limits: &[Limit], wait: Wait, most: Duration| {
+        let of: Vec<&Limit> = limits.iter().filter(|l| l.wait == wait).collect();
+        assert!(!of.is_empty(), "{wait:?}: {limits:?}");
+        for limit in of {
+            let left = limit.left.unwrap();
+            assert!(
+                left <= most && left > most - Duration::from_secs(5),
+                "{limits:?}"
+            );
+        }
+    };
+    let half_an_hour = Duration::from_secs(30 * 60);
+    let steps = Duration::from_secs(30);
+
+    download.fetch().unwrap();
+    let limits = network.take_limits();
+    assert!(
+        limits
+            .iter()
+            .all(|l| l.left.is_some() && l.wait != Wait::Whole),
+        "{limits:?}"
+    );
+    for wait in [Wait::Lookup, Wait::Connect, Wait::Request, Wait::Answer] {
+        at_most(&limits, wait, steps);
+    }
+    at_most(&limits, Wait::AnswerBody, half_an_hour);
+
+    upload.send(b"file", &mut |_| true).unwrap();
+    let limits = network.take_limits();
+    assert!(
+        limits
+            .iter()
+            .all(|l| l.left.is_some() && l.wait != Wait::Whole),
+        "{limits:?}"
+    );
+    for wait in [Wait::Lookup, Wait::Connect, Wait::Request] {
+        at_most(&limits, wait, steps);
+    }
+    at_most(&limits, Wait::RequestBody, half_an_hour);
+    // The server writes the file before it answers.
+    at_most(&limits, Wait::Answer, Duration::from_secs(5 * 60));
 }

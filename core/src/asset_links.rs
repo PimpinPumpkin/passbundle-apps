@@ -129,6 +129,17 @@ pub fn check(
     certificate: &[u8; 32],
     statements: Option<&str>,
 ) -> Result<bool> {
+    check_fetching(rp_id, package, certificate, statements, fetch)
+}
+
+/// `check`, fetching with `fetch` (the site's, or the tests' stand-in).
+fn check_fetching(
+    rp_id: &str,
+    package: &str,
+    certificate: &[u8; 32],
+    statements: Option<&str>,
+    fetch: impl FnOnce(&str) -> Result<String>,
+) -> Result<bool> {
     if let Some(given) = statements {
         return Ok(allows(given, package, certificate));
     }
@@ -239,21 +250,44 @@ mod tests {
 
     #[test]
     fn statements_given_are_read_but_not_kept() {
+        // A fetch that fails, as offline, and counts how often it's asked:
+        // nothing here looks up the name or reaches the network.
+        let fetched = std::cell::Cell::new(0);
+        let offline = |rp_id: &str| {
+            fetched.set(fetched.get() + 1);
+            assert_eq!(rp_id, "kept.example.test");
+            Err(Error::Network {
+                host: rp_id.into(),
+                why: crate::error::Unreached::NotFound,
+            })
+        };
+        let check = |statements| {
+            check_fetching(
+                "kept.example.test",
+                "com.example.kept",
+                &CERT,
+                statements,
+                offline,
+            )
+        };
         let named = statements(RELATION, "com.example.kept", &colons(&CERT));
-        assert!(check("kept.example.test", "com.example.kept", &CERT, Some(&named)).unwrap());
+        assert!(check(Some(&named)).unwrap());
         assert_eq!(
             kept("kept.example.test", "com.example.kept", &CERT).unwrap(),
             None
         );
-        // Not kept: asking without them fetches (which fails for this name).
-        assert!(check("kept.example.test", "com.example.kept", &CERT, None).is_err());
+        assert_eq!(fetched.get(), 0);
+        // Not kept: asking without them fetches (which fails here).
+        assert!(check(None).is_err());
+        assert_eq!(fetched.get(), 1);
         // The failure is kept for a while, as a no, so it isn't fetched again
         // at once; for this app and site only.
         assert_eq!(
             kept("kept.example.test", "com.example.kept", &CERT).unwrap(),
             Some(false)
         );
-        assert!(!check("kept.example.test", "com.example.kept", &CERT, None).unwrap());
+        assert!(!check(None).unwrap());
+        assert_eq!(fetched.get(), 1);
         assert_eq!(
             kept("kept.example.test", "com.example.other", &CERT).unwrap(),
             None

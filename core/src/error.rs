@@ -119,6 +119,14 @@ pub enum Error {
     Totp(&'static str),
     /// The server couldn't be reached: its name (and port), and why.
     Network { host: String, why: Unreached },
+    /// A proxy this device's settings name that PassBundle can't use, so
+    /// nothing was looked up or sent (net.rs, `Proxying`): a SOCKS proxy,
+    /// or a setting it can't read. The setting's name, never its value,
+    /// which may hold the proxy's password.
+    Proxy { setting: &'static str, socks: bool },
+    /// The server answered with a redirect, which PassBundle never follows
+    /// (net.rs): its name (and port).
+    Redirected(String),
     /// The server answered with an error, in its words.
     Server(String),
     /// The server answered with an error status, and no words of its own.
@@ -132,6 +140,11 @@ pub enum Error {
     /// answers at the address, but not as a PassBundle server does (a web
     /// page, a missing page, an answer that isn't the server's). Its name.
     NotAServer(String),
+    /// The same, for an address that redirects to another HTTPS address,
+    /// which is never followed: its name, and that address (`https://` and
+    /// its host, as server.rs's `moved_to` cleans it), for the person to
+    /// enter instead.
+    Moved { host: String, to: String },
     /// Signed out: the session ended and needs the master password again.
     SignedOut,
     /// The desktop agent isn't running here (or isn't installed).
@@ -219,6 +232,13 @@ impl Error {
     /// which server (`url`'s name and port), and why, from what the HTTP
     /// library says, without its words.
     pub(crate) fn unreached(url: &str, e: &net::Error) -> Error {
+        // Not sent at all: a proxy PassBundle can't use.
+        if let Some(proxy) = net::unusable_proxy(e) {
+            return Error::Proxy {
+                setting: proxy.setting,
+                socks: proxy.socks,
+            };
+        }
         Error::Network {
             host: host_of(url),
             why: why_unreached(e),
@@ -248,7 +268,11 @@ impl Error {
     pub fn about_the_server(&self) -> bool {
         matches!(
             self,
-            Error::Network { .. } | Error::BadAddress(_) | Error::NotAServer(_)
+            Error::Network { .. }
+                | Error::BadAddress(_)
+                | Error::NotAServer(_)
+                | Error::Moved { .. }
+                | Error::Redirected(_)
         )
     }
 }
@@ -380,6 +404,9 @@ impl fmt::Display for Error {
                 Unreached::TimedOut => write!(f, "PassBundle gave up waiting for {host}. Check that this device is online, then try again."),
                 Unreached::Certificate => write!(f, "PassBundle didn't connect to {host}: its certificate isn't trusted on this device. If it's your organization's server, ask your IT team."),
             },
+            Error::Proxy { setting, socks: true } => write!(f, "This device's {setting} setting names a SOCKS proxy, which PassBundle can't use, so nothing was sent. Use an HTTP proxy there, or remove the setting."),
+            Error::Proxy { setting, socks: false } => write!(f, "PassBundle can't read this device's {setting} setting, so nothing was sent. Set it to a proxy's address, like http://proxy.example.com:3128, or remove it."),
+            Error::Redirected(host) => write!(f, "PassBundle didn't follow a redirect from {host} to another address. If your server has moved, ask whoever runs it for its new address, and sign in there."),
             Error::Server(message) => write!(f, "Your server said: {}", sentence(message)),
             Error::Status(code) => status(f, *code),
             Error::TooManyTries => write!(f, "Too many tries. Wait a minute, then try again."),
@@ -387,6 +414,7 @@ impl fmt::Display for Error {
             Error::BadAddress(BadAddress::NotHttps) => write!(f, "Use an address that starts with https://. PassBundle talks to other computers only over HTTPS."),
             Error::BadAddress(BadAddress::NotAnAddress) => write!(f, "That isn't a server's address. Enter it like vault.example.com."),
             Error::NotAServer(host) => write!(f, "There's no PassBundle server at {host}. Check the address: it's where you open your web vault."),
+            Error::Moved { host, to } => write!(f, "There's no PassBundle server at {host}: it sends visitors to {to}. If that's where you open your web vault, enter that address."),
             Error::SignedOut => write!(f, "You've been signed out. Sign in again."),
             Error::NoAgent => write!(f, "PassBundle's desktop agent isn't running. Quit PassBundle and open it again, which starts it; if that doesn't help, install PassBundle again."),
             Error::AgentStopped => write!(f, "PassBundle's desktop agent stopped answering. Quit PassBundle and open it again."),
@@ -507,6 +535,47 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_that_cant_be_used_or_a_redirect_says_what_to_do() {
+        let socks = Error::Proxy {
+            setting: "ALL_PROXY",
+            socks: true,
+        };
+        assert_eq!(
+            socks.to_string(),
+            "This device's ALL_PROXY setting names a SOCKS proxy, which PassBundle can't use, so nothing was sent. Use an HTTP proxy there, or remove the setting."
+        );
+        let unread = Error::Proxy {
+            setting: "https_proxy",
+            socks: false,
+        };
+        assert_eq!(
+            unread.to_string(),
+            "PassBundle can't read this device's https_proxy setting, so nothing was sent. Set it to a proxy's address, like http://proxy.example.com:3128, or remove it."
+        );
+        // About this device: not offline (nothing was tried), and not the
+        // server's address.
+        for e in [&socks, &unread] {
+            assert!(!e.offline() && !e.about_the_server() && !e.signed_out());
+        }
+        let redirected = Error::Redirected("vault.example.test".into());
+        assert_eq!(
+            redirected.to_string(),
+            "PassBundle didn't follow a redirect from vault.example.test to another address. If your server has moved, ask whoever runs it for its new address, and sign in there."
+        );
+        let moved = Error::Moved {
+            host: "vault.example.test".into(),
+            to: "https://new.example.test".into(),
+        };
+        assert_eq!(
+            moved.to_string(),
+            "There's no PassBundle server at vault.example.test: it sends visitors to https://new.example.test. If that's where you open your web vault, enter that address."
+        );
+        for e in [&redirected, &moved] {
+            assert!(e.about_the_server() && !e.offline() && !e.signed_out());
+        }
+    }
+
+    #[test]
     fn hosts_are_named_as_typed_without_their_paths() {
         assert_eq!(host_of("https://vault.example.test/"), "vault.example.test");
         assert_eq!(host_of("http://127.0.0.1:8591/api"), "127.0.0.1:8591");
@@ -559,6 +628,19 @@ mod tests {
             },
             Error::ImportUnsure {
                 why: Box::new(Error::SignedOut),
+            },
+            Error::Proxy {
+                setting: "ALL_PROXY",
+                socks: true,
+            },
+            Error::Proxy {
+                setting: "https_proxy",
+                socks: false,
+            },
+            Error::Redirected("vault.example.test".into()),
+            Error::Moved {
+                host: "vault.example.test".into(),
+                to: "https://new.example.test".into(),
             },
         ]
         .map(|e| e.to_string());

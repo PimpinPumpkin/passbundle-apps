@@ -49,6 +49,9 @@ pub enum FetchError {
     TooSlow,
     /// Nothing there (404).
     NotFound,
+    /// Not sent: a proxy this device's settings name can't be used (net.rs),
+    /// in the words the person reads.
+    Proxy(String),
     Failed(String),
 }
 
@@ -59,7 +62,7 @@ impl std::fmt::Display for FetchError {
             FetchError::TooLong => write!(f, "longer than it may be"),
             FetchError::TooSlow => write!(f, "too slow"),
             FetchError::NotFound => write!(f, "not there"),
-            FetchError::Failed(why) => write!(f, "{why}"),
+            FetchError::Proxy(said) | FetchError::Failed(said) => write!(f, "{said}"),
         }
     }
 }
@@ -115,6 +118,9 @@ pub fn get(
         }
         let mut response = request.call().map_err(|e| match e {
             net::Error::Timeout(_) => FetchError::TooSlow,
+            e if net::unusable_proxy(&e).is_some() => {
+                FetchError::Proxy(crate::error::Error::unreached(&at, &e).to_string())
+            }
             e => FetchError::Failed(e.to_string()),
         })?;
         let status = response.status().as_u16();

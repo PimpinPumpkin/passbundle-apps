@@ -20,8 +20,8 @@ uses = [
 why = "ureq is the core's HTTP library, used only in src/net.rs. rustls-platform-verifier, which ureq uses to have the OS check certificates, is here for Android, where it's set up first (src/android.rs). The part of Windows' API is WebAuthn's (src/security_key/windows.rs). tiny_http is the tests' stand-in servers."
 
 ["core/src/net.rs"]
-uses = ["ureq"]
-why = "The core's one way out: every HTTP client it has, each with its purpose."
+uses = ["std::net::IpAddr", "ureq"]
+why = "The core's one way out: every HTTP client it has, each with its purpose. It reads addresses to know which are this computer's, which never go through a proxy."
 
 ["core/src/net/recorder.rs"]
 uses = ["std::net::IpAddr", "ureq"]

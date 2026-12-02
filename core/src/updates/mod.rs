@@ -386,6 +386,7 @@ fn network(e: FetchError) -> String {
         FetchError::Refused(_) => {
             "PassBundle's releases sent it somewhere else, so it didn't check.".into()
         }
+        FetchError::Proxy(said) => said,
         _ => "Couldn't check for updates. Check your connection and try again.".into(),
     }
 }
@@ -608,6 +609,7 @@ fn prepare(ctx: &Context, offer: &Offer) -> Result<(), String> {
         Err(FetchError::NotFound) => {
             return Err("Couldn't download the update: its file isn't there.".into())
         }
+        Err(FetchError::Proxy(said)) => return Err(said),
         Err(_) => {
             return Err("Couldn't download the update. Check your connection and try again.".into())
         }
