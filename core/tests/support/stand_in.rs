@@ -112,7 +112,17 @@ pub fn stand_in_with(
     refuse: Vec<(&'static str, &'static str)>,
     archived: &[&str],
 ) -> (String, Asked) {
-    let it = StandIn::start(refuse, archived);
+    stand_in_answering(refuse, archived, |_, _| None)
+}
+
+/// `stand_in_with`, asking `answer` first: a status and body for a method
+/// and path, or None to answer as it would have.
+pub fn stand_in_answering(
+    refuse: Vec<(&'static str, &'static str)>,
+    archived: &[&str],
+    answer: impl Fn(&str, &str) -> Option<(u16, Value)> + Send + 'static,
+) -> (String, Asked) {
+    let it = StandIn::start_answering(refuse, archived, answer);
     (it.url, it.asked)
 }
 
@@ -136,6 +146,15 @@ pub const PARTWAY: &str = "This item is too large to save.";
 
 impl StandIn {
     pub fn start(refuse: Vec<(&'static str, &'static str)>, archived: &[&str]) -> StandIn {
+        StandIn::start_answering(refuse, archived, |_, _| None)
+    }
+
+    /// `start`, asking `answer` first, as `stand_in_answering` says.
+    fn start_answering(
+        refuse: Vec<(&'static str, &'static str)>,
+        archived: &[&str],
+        answer: impl Fn(&str, &str) -> Option<(u16, Value)> + Send + 'static,
+    ) -> StandIn {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let it = StandIn {
             url: format!("http://{}", server.server_addr().to_ip().unwrap()),
@@ -146,7 +165,9 @@ impl StandIn {
         };
         let (log, kept) = (it.asked.clone(), it.sync.clone());
         let (refuse_after, signed_out) = (it.refuse_after.clone(), it.signed_out.clone());
-        std::thread::spawn(move || serve(server, refuse, log, kept, refuse_after, signed_out));
+        std::thread::spawn(move || {
+            serve(server, refuse, log, kept, refuse_after, signed_out, answer)
+        });
         it
     }
 }
@@ -175,6 +196,7 @@ fn serve(
     kept: Arc<Mutex<Value>>,
     refuse_after: Arc<Mutex<Vec<Option<usize>>>>,
     signed_out: Arc<Mutex<bool>>,
+    first: impl Fn(&str, &str) -> Option<(u16, Value)>,
 ) {
     let mut made = 0;
     for mut request in server.incoming_requests() {
@@ -193,6 +215,10 @@ fn serve(
                     tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
                 )
         };
+        if let Some((status, body)) = first(&method, &path) {
+            let _ = request.respond(json(status, body.to_string()));
+            continue;
+        }
         if let Some((_, words)) = refuse.iter().find(|(p, _)| path.starts_with(p)) {
             let _ = request.respond(json(400, json!({ "message": words }).to_string()));
             continue;

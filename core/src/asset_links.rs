@@ -14,9 +14,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::error::{Error, Result};
+use crate::net;
 
 const RELATION: &str = "delegate_permission/common.get_login_creds";
 const MOST: u64 = 64 * 1024;
@@ -103,20 +103,7 @@ fn host(rp_id: &str) -> Result<&str> {
 /// The site's statements, fetched from the site itself.
 pub fn fetch(rp_id: &str) -> Result<String> {
     let url = format!("https://{}/.well-known/assetlinks.json", host(rp_id)?);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(10)))
-        // Not "PassBundle": a site whose file is fetched shouldn't learn
-        // which password manager its visitor uses.
-        .user_agent("assetlinks-fetcher")
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into();
+    let agent = net::asset_links();
     let mut response = agent
         .get(&url)
         .call()

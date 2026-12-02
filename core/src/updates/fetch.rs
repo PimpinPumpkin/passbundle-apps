@@ -7,8 +7,7 @@
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use ureq::http::Uri;
-use ureq::tls::{RootCerts, TlsConfig};
+use crate::net::{self, http::Uri};
 
 /// Where checking and downloading may go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,25 +101,7 @@ pub fn get(
     mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<(), FetchError> {
     let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        // A connection of its own for each request, redirects too: a server
-        // that hangs up after answering, without saying it will, can't make
-        // the next request fail on a connection that's gone.
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
-        .https_only(!hosts.loopback)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(seconds.max(1) + 5)))
-        .user_agent("PassBundle")
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .build()
-        .into();
+    let agent = net::updates(hosts.loopback, seconds);
     let mut at = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
         if !permits(&at, hosts) {
@@ -133,7 +114,7 @@ pub fn get(
                 .header("X-GitHub-Api-Version", "2022-11-28");
         }
         let mut response = request.call().map_err(|e| match e {
-            ureq::Error::Timeout(_) => FetchError::TooSlow,
+            net::Error::Timeout(_) => FetchError::TooSlow,
             e => FetchError::Failed(e.to_string()),
         })?;
         let status = response.status().as_u16();

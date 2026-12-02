@@ -161,7 +161,11 @@ jobs:
       - name: Install the pinned Rust toolchain, with Android's targets
         run: cd core && rustup toolchain install && rustup target add aarch64-linux-android x86_64-linux-android
       - name: Build the core for phones and the emulator
-        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" tools/android-core.sh build arm64-v8a x86_64
+        run: |
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" tools/android-core.sh build arm64-v8a x86_64
+          # A release doesn't have the network recorder (the core's test-hooks
+          # feature, which only CI's builds have).
+          tools/check-recorder.sh without app/android/app/src/main/jniLibs/*/libpassbundle_core.so
       - name: Install Flutter at the pinned release
         run: |
           git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"

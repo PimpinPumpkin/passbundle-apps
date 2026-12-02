@@ -215,6 +215,7 @@ jobs:
             echo "The core was built with its test hooks." >&2
             exit 1
           fi
+          tools/check-recorder.sh without "$app/Contents/Frameworks/libpassbundle_core.dylib"
           # Every program and library in it, for both kinds of Mac.
           find "$app" -type f -print0 | while IFS= read -r -d '' file; do
             [[ "$(file -b "$file")" == *Mach-O* ]] || continue

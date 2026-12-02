@@ -5,6 +5,8 @@
 
 use std::fmt;
 
+use crate::net;
+
 /// Why a server couldn't be reached (`Error::Network`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unreached {
@@ -220,7 +222,7 @@ impl Error {
     /// A call that never got the server's answer, as the person reads it:
     /// which server (`url`'s name and port), and why, from what the HTTP
     /// library says, without its words.
-    pub(crate) fn unreached(url: &str, e: &ureq::Error) -> Error {
+    pub(crate) fn unreached(url: &str, e: &net::Error) -> Error {
         Error::Network {
             host: host_of(url),
             why: why_unreached(e),
@@ -272,7 +274,7 @@ pub(crate) fn host_of(url: &str) -> String {
 
 /// What kind of failure the HTTP library had, by its error, never by
 /// showing its words.
-fn why_unreached(e: &ureq::Error) -> Unreached {
+fn why_unreached(e: &net::Error) -> Unreached {
     use std::io::ErrorKind;
     // The TLS errors, rustls's and the OS verifier's, say which part failed,
     // as their own error or inside an io error from the connection: a
@@ -280,12 +282,12 @@ fn why_unreached(e: &ureq::Error) -> Unreached {
     // authority it doesn't know) is one this device won't send to.
     let certificate = e.to_string().to_lowercase().contains("certificate");
     match e {
-        ureq::Error::HostNotFound => Unreached::NotFound,
-        ureq::Error::Timeout(_) => Unreached::TimedOut,
-        ureq::Error::Io(io) if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+        net::Error::HostNotFound => Unreached::NotFound,
+        net::Error::Timeout(_) => Unreached::TimedOut,
+        net::Error::Io(io) if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
             Unreached::TimedOut
         }
-        ureq::Error::Io(io) if lookup_failed(io) => Unreached::NotFound,
+        net::Error::Io(io) if lookup_failed(io) => Unreached::NotFound,
         _ if certificate => Unreached::Certificate,
         _ => Unreached::NoAnswer,
     }
@@ -460,16 +462,16 @@ impl std::error::Error for Error {}
 mod tests {
     use super::*;
 
-    fn io(kind: std::io::ErrorKind, words: &str) -> ureq::Error {
-        ureq::Error::Io(std::io::Error::new(kind, words))
+    fn io(kind: std::io::ErrorKind, words: &str) -> net::Error {
+        net::Error::Io(std::io::Error::new(kind, words))
     }
 
     #[test]
     fn a_server_that_cant_be_reached_is_named_and_says_what_to_do() {
         let url = "https://vault.example.test:8443/api/sync?x=1";
-        let said = |e: ureq::Error| Error::unreached(url, &e).to_string();
+        let said = |e: net::Error| Error::unreached(url, &e).to_string();
         assert_eq!(
-            said(ureq::Error::HostNotFound),
+            said(net::Error::HostNotFound),
             "PassBundle couldn't find vault.example.test:8443. Check that this device is online and the address is right."
         );
         // The standard library's words for a name that didn't resolve are never shown.
@@ -490,7 +492,7 @@ mod tests {
             said(io(std::io::ErrorKind::TimedOut, "timed out")),
             "PassBundle gave up waiting for vault.example.test:8443. Check that this device is online, then try again."
         );
-        let cert = said(ureq::Error::Tls("invalid peer certificate: UnknownIssuer"));
+        let cert = said(net::Error::Tls("invalid peer certificate: UnknownIssuer"));
         assert_eq!(
             cert,
             "PassBundle didn't connect to vault.example.test:8443: its certificate isn't trusted on this device. If it's your organization's server, ask your IT team."
@@ -504,8 +506,8 @@ mod tests {
             )),
             cert
         );
-        assert!(Error::unreached(url, &ureq::Error::HostNotFound).offline());
-        assert!(Error::unreached(url, &ureq::Error::HostNotFound).about_the_server());
+        assert!(Error::unreached(url, &net::Error::HostNotFound).offline());
+        assert!(Error::unreached(url, &net::Error::HostNotFound).about_the_server());
         assert!(!Error::WrongSignIn.about_the_server());
     }
 
