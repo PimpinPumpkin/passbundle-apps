@@ -1822,6 +1822,75 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Local vaults are kept in `local/`, beside `accounts/` (DESIGN.md in
+    /// the meta repo, "Where it lives"). Opening, which deletes folders in
+    /// `accounts/` with no kept sync and carries an install from before
+    /// over, signing out of each account, which takes its folder off this
+    /// device, and opening again leave every file in `local/` as it was.
+    /// There's no "delete all data" to try.
+    #[test]
+    fn opening_and_signing_out_of_accounts_leave_local_vaults_alone() {
+        fn files_in(dir: &Path, all: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    all.push((path.clone(), None));
+                    files_in(&path, all);
+                } else {
+                    all.push((path.clone(), Some(fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let local_files = |dir: &Path| {
+            let mut all = Vec::new();
+            files_in(&dir.join("local"), &mut all);
+            all.sort();
+            all
+        };
+        let dir = new_dir();
+        // A local vault saved twice, and one being made.
+        let body =
+            |text: &str| crate::local::Body::new(zeroize::Zeroizing::new(text.to_owned())).unwrap();
+        let password =
+            crate::local::NewMasterPassword::for_setting(b"tq7-Vbx!92kLmz#Rw4pe").unwrap();
+        let keys = crate::local::Unlocked::create(&password).unwrap();
+        let local = crate::local::Local::in_app_folder(&dir);
+        let mut kept = local
+            .make(&keys, &body(r#"{"ciphers":[],"files":[]}"#))
+            .unwrap();
+        kept.save(&body(r#"{"ciphers":[{"id":"a"}],"files":[]}"#))
+            .unwrap();
+        fs::create_dir(dir.join("local").join(new_id())).unwrap();
+        let before = local_files(&dir);
+        assert_eq!(before.len(), 5);
+        // Two accounts, a sign-in given up, and an install from before
+        // signed out of.
+        let w = keep(&dir, work());
+        let p = keep(&dir, personal());
+        let given_up = new_id();
+        Store::new(dir.join("accounts").join(&given_up))
+            .save_preferences(&Preferences::default())
+            .unwrap();
+        Store::new(&dir)
+            .save_settings(&settings(personal(), "the-install"))
+            .unwrap();
+        let mut accounts = open(&dir);
+        assert!(!dir.join("accounts").join(&given_up).exists());
+        assert!(!dir.join("settings.json").exists());
+        assert_eq!(local_files(&dir), before);
+        accounts.sign_out(&w);
+        assert!(!dir.join("accounts").join(&w).exists());
+        assert_eq!(local_files(&dir), before);
+        drop(accounts);
+        let mut accounts = open(&dir);
+        accounts.sign_out(&p);
+        assert!(accounts.summaries().is_empty());
+        drop(accounts);
+        drop(open(&dir));
+        assert_eq!(local_files(&dir), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A phone's reminders while PassBundle is closed, for every account on
     /// it (docs/phones.md): each unlocked one's worked out again, a locked
     /// one's kept as it was, added up by day; what the phone said counts as

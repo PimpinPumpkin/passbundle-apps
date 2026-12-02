@@ -4,6 +4,10 @@
 //! and what's left in memory are in tests/local_vault.rs.
 
 mod limits;
+mod links;
+mod power;
+mod processes;
+mod saving;
 mod vectors;
 
 use std::cell::Cell;

@@ -206,6 +206,12 @@ impl<S: Read + Seek> Checked<S> {
         &self.header
     }
 
+    /// The header's MAC, as the file has it: what a save compares with the
+    /// last one this process opened or saved.
+    pub(super) fn mac(&self) -> [u8; MAC] {
+        self.mac
+    }
+
     /// Opens it with its master password, as typed. It can be tried again
     /// after a wrong one.
     pub fn open(&mut self, password: &MasterPassword) -> Result<Opened> {

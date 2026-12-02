@@ -69,6 +69,18 @@ impl File {
         out.write_all(&self.head)?;
         out.write_all(&self.body)
     }
+
+    /// Everything before the body, then the body: the whole file.
+    pub(super) fn parts(&self) -> [&[u8]; 2] {
+        [&self.head, &self.body]
+    }
+
+    /// The header's MAC, the last part of the head.
+    pub(super) fn mac(&self) -> [u8; MAC] {
+        let mut mac = [0u8; MAC];
+        mac.copy_from_slice(&self.head[self.head.len() - MAC..]);
+        mac
+    }
 }
 
 impl Unlocked {
@@ -138,6 +150,20 @@ impl Unlocked {
     /// The key every value in the body is under.
     pub fn user_key(&self) -> &SymmetricKey {
         &self.user_key
+    }
+
+    /// The same keys, as if saved this many times.
+    #[cfg(test)]
+    pub(super) fn with_saved(&self, saved: u64) -> Unlocked {
+        Unlocked {
+            saved,
+            ..self.clone()
+        }
+    }
+
+    /// The user key under the stretched master key, as the header has it.
+    pub(super) fn wrapped_key(&self) -> &EncString {
+        &self.key
     }
 
     /// The number of the next save, or `NoMoreSaves`. The count never wraps,
