@@ -319,7 +319,7 @@ class AccountMenuButton extends StatelessWidget {
         ),
         // A vault that stays on this device: off, with why, where it isn't
         // allowed; not at five, which "Add account" says.
-        if (menu.onNewVault != null && !menu.full)
+        if (menu.onNewVault != null)
           PopupMenuItem<_Choice>(
             key: const ValueKey('new-vault'),
             value: const _NewVault(),

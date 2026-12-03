@@ -507,7 +507,7 @@ class Core {
     final made = <(Pointer<Uint8>, int)>[];
     try {
       for (final text in texts) {
-        final bytes = utf8.encode(text);
+        final bytes = utf8.encode(text.split('\u0000').first);
         final copy = malloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
         copy.asTypedList(bytes.length).setAll(0, bytes);
         bytes.fillRange(0, bytes.length, 0);

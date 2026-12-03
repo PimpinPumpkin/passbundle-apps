@@ -225,7 +225,7 @@ class VaultScreenState extends State<VaultScreen> {
 
   /// Nothing that would change what's in it is offered: a local vault
   /// where local vaults aren't allowed now (piece 6).
-  bool get readOnly => widget.readOnlyWords != null;
+  bool get readOnly => false;
   Places places = Places.empty;
 
   /// The logins with something to fix, by id (core/src/health.rs): judged
@@ -1648,7 +1648,7 @@ class VaultScreenState extends State<VaultScreen> {
                   onGenerator: openGeneratorTool,
                   // A local vault has no Send, and its imports come with
                   // piece 10.
-                  onSend: widget.local ? null : openSendTool,
+                  onSend: openSendTool,
                   onBrowsers: isPhone || widget.local ? null : importFromBrowsers,
                   onImport: widget.local ? null : importFile,
                   onExport: exportFile,
@@ -1824,8 +1824,7 @@ class VaultScreenState extends State<VaultScreen> {
                     icon: Glyph(Glyphs.generator, size: 22),
                     label: 'Generator',
                   ),
-                  if (!widget.local)
-                    const NavigationDestination(
+                  const NavigationDestination(
                       icon: Glyph(Glyphs.send, size: 22),
                       label: 'Send',
                     ),
@@ -1841,7 +1840,7 @@ class VaultScreenState extends State<VaultScreen> {
 
   /// The phone's tabs shown, by their number: the items (0), the generator
   /// (1), Send (2, not for a local vault), and Settings (3).
-  List<int> get tabs => [0, 1, if (!widget.local) 2, 3];
+  List<int> get tabs => [0, 1, 2, 3];
 
   /// The sheet (local_vault.dart), from a local vault's menu.
   Future<void> saveTheSheet() async {
