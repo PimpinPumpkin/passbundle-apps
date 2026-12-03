@@ -710,7 +710,9 @@ impl Accounts {
     /// must be a copy of it, kept as a previous copy. Gives its id. The
     /// backup is let go once it's restored; a refusal or a failure keeps it,
     /// to try again. Either is refused first while this device doesn't allow
-    /// local vaults (managed.rs).
+    /// local vaults (managed.rs). The vault restored is the one shown, and
+    /// one restored as its own is listed in `local.json` as a vault made
+    /// here is, as "On this device" in the first color free (piece 7).
     pub fn restore(&mut self, replace: &str) -> std::result::Result<String, LocalError> {
         // Whether this device allows it comes first, before what's held or here.
         crate::local::may_change(!replace.is_empty())?;
@@ -731,6 +733,11 @@ impl Accounts {
             }
             let vault = LocalVault::restore(&self.local, backup)?;
             let id = vault.id().as_str().to_owned();
+            // Listed as a vault made here is, with no name ("On this
+            // device") and the first color free. A local.json that can't be
+            // read is left as it is: the vault is restored all the same.
+            let tone = self.free_tone();
+            let _ = crate::local::listed::label(&self.dir, vault.id(), None, Some(&tone));
             self.locals.push(vault);
             id
         } else {
@@ -743,6 +750,8 @@ impl Accounts {
             replace.to_owned()
         };
         self.restoring = None;
+        // The vault restored is the one the screens show, as one made is.
+        self.show_local(Some(id.clone()));
         Ok(id)
     }
 
@@ -986,15 +995,32 @@ impl Accounts {
             .any(|(_, vault)| vault.has_passkey_among(rp_id, ids))
     }
 
-    /// What a search finds in every unlocked account, with the account
-    /// each item is in and its vault: by name, as one account's list is,
-    /// and for the same name, the one shown first.
+    /// What a search finds in every unlocked account and local vault (the
+    /// "All accounts" place; a local vault's from piece 7), with the
+    /// account or vault each item is in and its vault: by name, as one
+    /// account's list is, and for the same name, the one shown first, then
+    /// the accounts, then the local vaults. Only this: autofill's and
+    /// passkeys' calls across accounts (`unlocked_shown_first`) leave local
+    /// vaults out until pieces 9 and 11.
     pub fn search_all<'a>(
         &'a self,
         query: &str,
     ) -> Vec<(&'a str, &'a Vault, &'a crate::vault::Item)> {
-        let mut found: Vec<(&str, &Vault, &crate::vault::Item)> = self
-            .unlocked_shown_first()
+        let mut vaults: Vec<(&str, &Vault)> = self.unlocked_shown_first().collect();
+        vaults.extend(
+            self.locals
+                .iter()
+                .filter_map(|local| Some((local.id().as_str(), local.vault()?))),
+        );
+        if let Some(at) = self
+            .shown()
+            .and_then(|shown| vaults.iter().position(|(id, _)| *id == shown))
+        {
+            let shown = vaults.remove(at);
+            vaults.insert(0, shown);
+        }
+        let mut found: Vec<(&str, &Vault, &crate::vault::Item)> = vaults
+            .into_iter()
             .flat_map(|(id, vault)| vault.search(query).into_iter().map(move |i| (id, vault, i)))
             .collect();
         // Stable: within a name, the account order stays.
@@ -3065,6 +3091,110 @@ mod tests {
         let first_free = TONES.iter().find(|t| **t != personal_tone).unwrap();
         assert_eq!(again.free_tone(), *first_free);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// "All accounts" with local vaults in it (DESIGN.md in the meta repo,
+    /// "The screens (piece 7)", "The second half"): an unlocked local
+    /// vault's items are searched with the accounts', each with its vault's
+    /// id, by name, the one shown first for the same name; a locked one's
+    /// aren't; and autofill's and passkeys' calls across accounts still
+    /// leave local vaults out (pieces 9 and 11).
+    #[test]
+    fn all_accounts_lists_an_unlocked_local_vaults_items_and_autofill_still_leaves_them_out() {
+        use crate::matching::Target;
+        use crate::vault::ItemDraft;
+        let dir = new_dir();
+        let w = keep(&dir, work());
+        let mut accounts = open(&dir);
+        accounts.app(&w).unwrap().unlock(work().password).unwrap();
+        let password = "Zr4#p\u{e9}Lq8-vWm2!xKt9s\u{f1}b".as_bytes();
+        let login = |name: &str| ItemDraft {
+            name: name.to_owned(),
+            username: Some("ana@example.test".to_owned()),
+            uris: vec!["https://shared.example.test/sign-in".to_owned()],
+            ..ItemDraft::default()
+        };
+        let home = accounts.make_local(password, "Home").unwrap();
+        accounts
+            .local(&home)
+            .unwrap()
+            .save(None, &login("Payroll"))
+            .unwrap();
+        accounts
+            .local(&home)
+            .unwrap()
+            .save(None, &login("Alarm"))
+            .unwrap();
+        let travel = accounts.make_local(password, "Travel").unwrap();
+        accounts
+            .local(&travel)
+            .unwrap()
+            .save(None, &login("Zoo"))
+            .unwrap();
+        let found = |accounts: &Accounts, query: &str| -> Vec<(String, String)> {
+            accounts
+                .search_all(query)
+                .into_iter()
+                .map(|(id, _, i)| (id.to_owned(), i.name.clone()))
+                .collect()
+        };
+        // Travel is shown (made last): by name, and for "Payroll", which the
+        // account and Home both have, the account before the local vault.
+        assert_eq!(accounts.shown(), Some(travel.as_str()));
+        assert_eq!(
+            found(&accounts, ""),
+            vec![
+                (home.clone(), "Alarm".to_owned()),
+                (w.clone(), "Payroll".to_owned()),
+                (home.clone(), "Payroll".to_owned()),
+                (travel.clone(), "Zoo".to_owned()),
+            ]
+        );
+        // Home shown: its "Payroll" first.
+        accounts.switch(&home).unwrap();
+        assert_eq!(
+            found(&accounts, "pay"),
+            vec![
+                (home.clone(), "Payroll".to_owned()),
+                (w.clone(), "Payroll".to_owned()),
+            ]
+        );
+        // A locked local vault's items aren't there.
+        accounts.lock(&home);
+        assert_eq!(
+            found(&accounts, ""),
+            vec![
+                (w.clone(), "Payroll".to_owned()),
+                (travel.clone(), "Zoo".to_owned()),
+            ]
+        );
+        // Autofill and passkeys leave the local vaults out, open or not.
+        accounts.local(&home).unwrap().unlock(password).unwrap();
+        let site = Target::Website("shared.example.test");
+        let filled: Vec<&str> = accounts
+            .fillable(&site)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(filled, vec![w.as_str()]);
+        let handle = [1u8; 16];
+        let new_passkey = crate::matching::PasskeySite {
+            rp_id: "shared.example.test",
+            user_handle: &handle,
+            app: None,
+        };
+        let offered: Vec<&str> = accounts
+            .passkey_logins(&new_passkey)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(offered, vec![w.as_str()]);
+        assert_eq!(
+            accounts.may_add(crate::vault::ItemKind::Card),
+            vec![w.as_str()]
+        );
+        drop(accounts);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
