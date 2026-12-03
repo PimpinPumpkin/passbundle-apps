@@ -489,6 +489,15 @@ void main() {
         'Travel card',
       );
       await tester.tap(find.text('Save'));
+      // The new name is in the editor's own field already, so the wait is
+      // for the editor to close: tapping another item while it's still
+      // saving hits the editor instead. It closes once the core answers,
+      // then its page's closing runs on the test's own clock.
+      await pumpUntilGone(
+        tester,
+        find.text('Edit card'),
+        step: const Duration(milliseconds: 50),
+      );
       await pumpUntil(tester, find.text('Travel card'));
       await pumpUntil(tester, find.byTooltip('Sync'));
       expect(standIn.asked, contains('PUT /api/ciphers/$card'));

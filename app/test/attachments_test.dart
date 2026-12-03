@@ -239,6 +239,24 @@ Future<void> pumpOn(
   throw TestFailure('Never showed up: $finder');
 }
 
+/// As [pumpOn], until [done] says so: for what the stand-in server sees.
+Future<void> pumpOnUntil(
+  WidgetTester tester,
+  bool Function() done,
+  String what, {
+  Duration timeout = const Duration(seconds: 20),
+}) async {
+  final end = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(end)) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump(uploadPoll);
+    if (done()) return;
+  }
+  throw TestFailure('Never happened: $what');
+}
+
 bool holds(List<int> bytes, List<int> part) {
   for (var i = 0; i + part.length <= bytes.length; i++) {
     var all = true;
@@ -360,6 +378,15 @@ void main() {
     expect(find.byKey(const ValueKey('upload-progress')), findsOneWidget);
     // Attach waits while a file is on its way.
     expect(find.byKey(const ValueKey('attach-file')), findsNothing);
+    // Canceled once the server has the start, so there's a record for the
+    // app to delete. "Attaching" shows as soon as the file is picked, and
+    // on a slow machine a Cancel then stops the upload before the start is
+    // asked for, with nothing to delete.
+    await pumpOnUntil(
+      tester,
+      () => standIn.started.isNotEmpty,
+      'the server asked to start the attachment',
+    );
     await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
     await tester.pump();
     expect(find.text('Canceling'), findsOneWidget);
