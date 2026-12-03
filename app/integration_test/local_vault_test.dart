@@ -179,10 +179,16 @@ void main() {
         await pumpUntil(tester, find.text('Unlock Home'));
       }
 
+      final unlockField = find.byKey(const ValueKey('local-unlock-password'));
       Future<void> unlock(String password) async {
-        await tester.enterText(
-          find.byKey(const ValueKey('local-unlock-password')),
-          password,
+        await tester.enterText(unlockField, password);
+        FocusManager.instance.primaryFocus?.unfocus();
+        await tester.pump(const Duration(milliseconds: 300));
+        // What goes to the core is what was typed, every code unit of it.
+        expect(
+          tester.widget<TextField>(unlockField).controller!.text.codeUnits,
+          password.codeUnits,
+          reason: 'the master password field, as Unlock is tapped',
         );
         await tapWhenStill(tester, find.text('Unlock'));
       }
@@ -191,7 +197,18 @@ void main() {
       await unlock('not it at all');
       await pumpUntil(tester, find.text('That master password isn\'t right.'));
       await unlock(decomposed);
-      await pumpUntil(tester, find.byType(VaultScreen));
+      try {
+        await pumpUntil(tester, find.byType(VaultScreen));
+      } on TestFailure catch (e) {
+        // Which side: the core, given the same password straight, and
+        // typed composed.
+        final straight = await Core.localOpen(decomposed);
+        final asMade = await Core.localOpen(composed);
+        throw TestFailure(
+          '$e\nThe core given it straight: ${straight.body}; composed: '
+          '${asMade.body}',
+        );
+      }
 
       // An item made.
       await tapWhenStill(

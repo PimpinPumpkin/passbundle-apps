@@ -173,6 +173,18 @@ Future<void> makeVault(
   await tester.pumpAndSettle();
 }
 
+/// Takes the message showing away, as its time running out would: the
+/// test's clock doesn't move by itself, so one that waits behind it (a
+/// SnackBar queues) would never show.
+Future<void> dismissMessages(WidgetTester tester) async {
+  for (final messenger in tester.stateList<ScaffoldMessengerState>(
+    find.byType(ScaffoldMessenger),
+  )) {
+    messenger.removeCurrentSnackBar();
+  }
+  await tester.pump();
+}
+
 /// The account menu, from the name at the foot of the menu.
 Future<void> openMenu(WidgetTester tester) async {
   await tester.tap(find.byTooltip('Accounts'));
@@ -420,6 +432,8 @@ void main() {
         find.widgetWithText(TextField, 'Mail'),
         'Home mail',
       );
+      // "Saved" is still showing; this one would wait behind it.
+      await dismissMessages(tester);
       await tester.tap(find.text('Save'));
       await pumpUntil(tester, find.text('Saved the changes'));
       await tester.pumpAndSettle();
@@ -444,6 +458,7 @@ void main() {
       await tester.pump();
       await tester.tap(find.byTooltip('Move to trash'));
       await tester.pumpAndSettle();
+      await dismissMessages(tester);
       await tester.tap(find.widgetWithText(FilledButton, 'Move to trash'));
       await pumpUntil(tester, find.text('Moved Home mail to the trash.'));
       expect(find.widgetWithText(ItemRow, 'Home mail'), findsNothing);
@@ -550,6 +565,9 @@ void main() {
         find.byKey(const ValueKey('delete-password')),
         decomposed,
       );
+      // The wrong one was cleared, so Delete waits for this one to be drawn.
+      await tester.pump();
+      expect(mayDelete(), isTrue);
       await tester.tap(find.byKey(const ValueKey('delete-vault')));
       // Gone, and with nothing else here, the first screen again.
       await pumpUntil(tester, find.text('Use PassBundle without an account'));

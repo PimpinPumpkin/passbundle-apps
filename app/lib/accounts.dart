@@ -550,11 +550,15 @@ Future<void> showAccounts(
 }) => showModalBottomSheet<void>(
   context: context,
   showDragHandle: true,
+  // It scrolls: five accounts and vaults, Add account, New vault on this
+  // device, and Sign out are taller than a small phone's sheet.
   builder: (sheet) => SafeArea(
-    child: AccountsList(
-      menu: menu,
-      signOut: signOut,
-      done: () => Navigator.pop(sheet),
+    child: SingleChildScrollView(
+      child: AccountsList(
+        menu: menu,
+        signOut: signOut,
+        done: () => Navigator.pop(sheet),
+      ),
     ),
   ),
 );
