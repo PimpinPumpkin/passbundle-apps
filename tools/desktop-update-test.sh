@@ -215,9 +215,20 @@ install_old
 : > "$serve/requests.log"
 : > "$work/data/update-test.log"
 open_app
+# 0.1.1 is what's installed from the start, so waiting for that alone can end
+# before the app has even looked for an update: on Windows, `opened` can be
+# the shell's own PID, read before the shell started the app, and then any
+# PassBundle running counts as the one that came back. First, what the app
+# says as it opens again after going back.
+went_back="PassBundle 0.1.3 didn't start, so PassBundle went back to 0.1.1."
+for _ in $(seq 360); do
+  grep -qF "$went_back" "$work/data/update-test.log" 2> /dev/null && break
+  sleep 0.5
+done
+grep -qF "$went_back" "$work/data/update-test.log" \
+  || { echo "Waited 3 minutes for the app to say: $went_back" >&2; exit 1; }
 wait_for 0.1.1 "$opened"
 grep -q "GET /assets/$os-v0.1.3/PassBundle-0.1.3-$platform" "$serve/requests.log"
-grep -q "PassBundle 0.1.3 didn't start, so PassBundle went back to 0.1.1." "$work/data/update-test.log"
 leftovers=$(ls -A "$work/install")
 [ "$leftovers" = PassBundle ] || { echo "Left beside it: $leftovers" >&2; exit 1; }
 echo "PassBundle 0.1.3 didn't start, so PassBundle went back to 0.1.1, which opened again."
