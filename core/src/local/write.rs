@@ -152,6 +152,16 @@ impl Unlocked {
         &self.user_key
     }
 
+    /// The same keys, counting on from `saved`: its next save is one more.
+    /// A backup that replaces a vault here is saved that way, one more than
+    /// the most that vault and its copies were saved (restore.rs).
+    pub(super) fn counting_from(&self, saved: u64) -> Unlocked {
+        Unlocked {
+            saved,
+            ..self.clone()
+        }
+    }
+
     /// The same keys, for a vault with another id.
     #[cfg(test)]
     pub(super) fn with_vault_id(&self, vault_id: &str) -> Unlocked {

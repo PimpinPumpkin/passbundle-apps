@@ -27,7 +27,9 @@
 //! core (piece 4)", "The bridge") are kept beside the accounts: each vault's
 //! folder in `local/` is found as the app opens and held, locked, as a
 //! `LocalVault`, and nothing of one is in accounts.json. `app` never answers
-//! a local vault's id; `local` does.
+//! a local vault's id; `local` does. A backup being restored ("Backups in
+//! the core (piece 5)") is held here too, opened, until it's restored as a
+//! vault of its own or in place of the one here that's a copy of it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -43,7 +45,7 @@ use crate::autolock::{Readings, Reason};
 use crate::error::{Error, Result};
 use crate::expiration::{Counts, Date, Schedule};
 use crate::kdf::normalize_email;
-use crate::local::{Found, Local, LocalError, LocalVault};
+use crate::local::{Backup, FileError, Found, Here, Local, LocalError, LocalVault, RestoreError};
 use crate::secrets::SecretStore;
 use crate::security_key::{KeyAnswer, SecurityKeyRequest};
 use crate::server::Device;
@@ -168,6 +170,24 @@ pub struct Accounts {
     /// order they were found and made: each locked until it's opened.
     local: Local,
     locals: Vec<LocalVault>,
+    /// A backup opened to restore (`restore_open`), until it's restored or
+    /// let go; and the file wrong master passwords were last typed for, and
+    /// how many in a row.
+    restoring: Option<Backup>,
+    restore_tries: Option<(PathBuf, u32)>,
+}
+
+/// A backup opened to restore, as the screens show it before "Restore" or
+/// "Replace" (`Accounts::restore_open`).
+#[derive(Debug)]
+pub struct Restorable {
+    pub name: Option<String>,
+    pub items: usize,
+    pub attachments: usize,
+    pub missing: usize,
+    /// The vault here that's a copy of it, by its id here, if there's one:
+    /// otherwise this device has never seen it.
+    pub here: Option<(String, Here)>,
 }
 
 /// An account's id on this device: 32 hex digits, made here.
@@ -276,6 +296,8 @@ impl Accounts {
             beside: false,
             local: Local::in_app_folder(dir),
             locals: Vec::new(),
+            restoring: None,
+            restore_tries: None,
         };
         accounts.list = kept.iter().map(|id| accounts.app_for(id)).collect();
         accounts.find_locals();
@@ -346,6 +368,8 @@ impl Accounts {
             // (DESIGN.md in the meta repo, piece 11).
             local: Local::in_app_folder(dir),
             locals: Vec::new(),
+            restoring: None,
+            restore_tries: None,
         };
         accounts.list = kept
             .iter()
@@ -448,6 +472,99 @@ impl Accounts {
         self.locals[at].delete(password)?;
         self.locals.remove(at);
         Ok(())
+    }
+
+    /// Whether the file at `path` is a whole vault, before its password
+    /// ("Opening one, in order", steps 1 to 7). Nothing changes.
+    pub fn restore_check(&self, path: &Path) -> std::result::Result<(), LocalError> {
+        Backup::check(path).map_err(|why| LocalError::Restore(RestoreError::File(why)))
+    }
+
+    /// Opens the backup at `path` with its master password (in NFC) and
+    /// holds it to restore, letting go of any held before: what it is, and
+    /// the vault here that's a copy of it. Wrong ones are counted for that
+    /// file. Nothing on the disk changes.
+    pub fn restore_open(
+        &mut self,
+        path: &Path,
+        typed: &[u8],
+    ) -> std::result::Result<Restorable, LocalError> {
+        self.restoring = None;
+        let backup = match Backup::open(path, typed) {
+            Ok(backup) => backup,
+            Err(FileError::WrongPassword { unknown_character }) => {
+                let tries = match &self.restore_tries {
+                    Some((last, tries)) if last == path => tries.saturating_add(1),
+                    _ => 1,
+                };
+                self.restore_tries = Some((path.to_owned(), tries));
+                return Err(LocalError::Restore(RestoreError::WrongPassword {
+                    unknown_character,
+                    tries,
+                }));
+            }
+            Err(why) => return Err(LocalError::Restore(RestoreError::File(why))),
+        };
+        self.restore_tries = None;
+        let here = self
+            .locals
+            .iter()
+            .find_map(|vault| Some((vault.id().as_str().to_owned(), vault.beside(&backup)?)));
+        let restorable = Restorable {
+            name: backup.name().map(str::to_owned),
+            items: backup.items(),
+            attachments: backup.attachments(),
+            missing: backup.missing(),
+            here,
+        };
+        self.restoring = Some(backup);
+        Ok(restorable)
+    }
+
+    /// Restores the backup held (`restore_open`): with `replace` empty, as a
+    /// vault of its own, under a new id here, open, refused while a vault
+    /// here is a copy of it (no "Keep both") or five accounts and vaults
+    /// are here; otherwise in place of the vault here with that id, which
+    /// must be a copy of it, kept as a previous copy. Gives its id. The
+    /// backup is let go once it's restored; a refusal or a failure keeps it,
+    /// to try again.
+    pub fn restore(&mut self, replace: &str) -> std::result::Result<String, LocalError> {
+        let backup = self
+            .restoring
+            .as_mut()
+            .ok_or(LocalError::Restore(RestoreError::NothingOpen))?;
+        let id = if replace.is_empty() {
+            if self
+                .locals
+                .iter()
+                .any(|vault| vault.beside(backup).is_some())
+            {
+                return Err(LocalError::Restore(RestoreError::Here));
+            }
+            if self.list.len() + self.locals.len() >= MOST {
+                return Err(LocalError::TooMany);
+            }
+            let vault = LocalVault::restore(&self.local, backup)?;
+            let id = vault.id().as_str().to_owned();
+            self.locals.push(vault);
+            id
+        } else {
+            let vault = self
+                .locals
+                .iter_mut()
+                .find(|vault| vault.id().as_str() == replace)
+                .ok_or(LocalError::Missing)?;
+            vault.replace_with(backup)?;
+            replace.to_owned()
+        };
+        self.restoring = None;
+        Ok(id)
+    }
+
+    /// Lets go of the backup held to restore, wiping its keys and body.
+    pub fn restore_cancel(&mut self) {
+        self.restoring = None;
+        self.restore_tries = None;
     }
 
     fn folders(&self) -> PathBuf {
@@ -1239,6 +1356,9 @@ impl Accounts {
     /// account locks if its own choice, or its policy, says to, and each
     /// local vault by its own choice. Whether any did.
     pub fn sleeping(&mut self) -> bool {
+        // A backup opened to restore is let go, whatever the choices: it's
+        // open, and it's no vault's yet.
+        self.restoring = None;
         let mut any = false;
         for app in &mut self.list {
             any |= app.sleeping();

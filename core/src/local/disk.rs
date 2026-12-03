@@ -14,7 +14,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,6 +58,9 @@ enum How {
     Read,
     /// Made new, 0600, where nothing has the name.
     New,
+    /// Made new, as `New`, and read back through the same handle: a backup
+    /// (backups.rs).
+    NewToReadBack,
     /// Made if it isn't there, 0600, and never written.
     Lock,
 }
@@ -107,6 +110,17 @@ impl Folder {
         Ok(Folder {
             path: path.to_owned(),
             sys: sys::Folder::open(path)?,
+        })
+    }
+
+    /// The folder at `path` the person chose to save a backup in: reached as
+    /// its path says, a link the person made on the way included, and
+    /// whoever's it is. Nothing about it changes. Every call after this
+    /// names a file in it, as in any other `Folder`.
+    pub(super) fn open_chosen(path: &Path) -> io::Result<Folder> {
+        Ok(Folder {
+            path: path.to_owned(),
+            sys: sys::Folder::open_chosen(path)?,
         })
     }
 
@@ -211,6 +225,48 @@ impl Folder {
             #[cfg(test)]
             id,
         })
+    }
+
+    /// As `create`, with the file open to be read back as well
+    /// (`NewFile::reread`): a backup, in a folder others may write in, is
+    /// read back through the handle that wrote it, never a name.
+    pub(super) fn create_to_read_back(&self, name: impl AsRef<OsStr>) -> io::Result<NewFile> {
+        let name = name.as_ref();
+        #[cfg(test)]
+        let path = self.path.join(name);
+        #[cfg(test)]
+        layer::before(Op::Create, &path)?;
+        let file = self.sys.open_file_at(name, How::NewToReadBack)?;
+        #[cfg(test)]
+        let id = layer::new_file();
+        #[cfg(test)]
+        layer::after(|| Done::Create(path.clone(), id))?;
+        Ok(NewFile {
+            file,
+            #[cfg(test)]
+            path,
+            #[cfg(test)]
+            id,
+        })
+    }
+
+    /// Deletes the file `made` is, at `name`, only while the name is still
+    /// that file: on Apple systems and Linux, the same device and inode; on
+    /// Windows, which can't tell without more of its own calls, while it's
+    /// a plain file. Anything else at the name is left, and stops it.
+    pub(super) fn remove_made(&self, name: impl AsRef<OsStr>, made: &NewFile) -> io::Result<()> {
+        let name = name.as_ref();
+        if !self.sys.is_same_file(name, &made.file)? {
+            return Err(not_ours());
+        }
+        retrying(|| {
+            #[cfg(test)]
+            layer::before(Op::Delete, &self.path.join(name))?;
+            self.sys.remove_at(name, false)
+        })?;
+        #[cfg(test)]
+        layer::after(|| Done::Delete(self.path.join(name)))?;
+        Ok(())
     }
 
     /// A second name for a plain file, which mustn't be there.
@@ -355,7 +411,7 @@ impl NewFile {
     }
 
     /// Copies exactly `length` bytes from `from`, in pieces.
-    pub(super) fn copy_from(&mut self, from: &mut File, length: u64) -> io::Result<()> {
+    pub(super) fn copy_from(&mut self, from: &mut impl Read, length: u64) -> io::Result<()> {
         #[cfg(test)]
         let half = layer::before(Op::Copy, &self.path)?;
         #[cfg(test)]
@@ -364,7 +420,7 @@ impl NewFile {
         let mut copied = Vec::new();
         let mut piece = vec![0u8; 64 * 1024];
         let mut left = length;
-        let mut from = Read::by_ref(from).take(length);
+        let mut from = from.take(length);
         while left > 0 {
             let read = match from.read(&mut piece) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -399,6 +455,19 @@ impl NewFile {
         #[cfg(test)]
         layer::after(|| Done::Flush(self.id))?;
         Ok(())
+    }
+
+    /// The file from its start, through the handle that wrote it, to read it
+    /// back: from the disk where the OS can be asked to (`drop_cache`). Only
+    /// a file `Folder::create_to_read_back` made can be read.
+    pub(super) fn reread(&mut self) -> io::Result<&mut File> {
+        #[cfg(test)]
+        layer::before(Op::Read, &self.path)?;
+        drop_cache(&self.file);
+        self.file.seek(SeekFrom::Start(0))?;
+        #[cfg(test)]
+        layer::after(|| Done::Read(self.path.clone()))?;
+        Ok(&mut self.file)
     }
 }
 

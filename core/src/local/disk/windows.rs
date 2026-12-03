@@ -52,6 +52,17 @@ impl Folder {
         }
     }
 
+    /// The folder at `path` the person chose to save a backup in, as its
+    /// path reaches it (a link or junction the person made on the way
+    /// included).
+    pub(super) fn open_chosen(path: &Path) -> io::Result<Folder> {
+        if fs::metadata(path)?.is_dir() {
+            Ok(Folder(path.to_owned()))
+        } else {
+            Err(not_ours())
+        }
+    }
+
     pub(super) fn open_at(&self, name: &OsStr) -> io::Result<Folder> {
         Folder::open(&self.0.join(name))
     }
@@ -81,6 +92,7 @@ impl Folder {
         match how {
             How::Read => options.read(true),
             How::New => options.write(true).create_new(true),
+            How::NewToReadBack => options.read(true).write(true).create_new(true),
             How::Lock => options.read(true).write(true).create(true),
         };
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
@@ -89,6 +101,14 @@ impl Folder {
             return Err(not_ours());
         }
         Ok(file)
+    }
+
+    /// Whether `name` is still a plain file. Windows can tell whether it's
+    /// the same file only with calls of its own (`GetFileInformationByHandle`),
+    /// so a name looked at just before it's used is as far as this goes, as
+    /// for every name here.
+    pub(super) fn is_same_file(&self, name: &OsStr, _file: &File) -> io::Result<bool> {
+        Ok(self.kind_at(name)? == Kind::File)
     }
 
     /// `CreateHardLinkW`.

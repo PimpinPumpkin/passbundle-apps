@@ -59,7 +59,7 @@ fn is_link(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-mod unix {
+pub(super) mod unix {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
@@ -70,7 +70,7 @@ mod unix {
     /// false where the system refuses to. Android refuses the shell user
     /// the phone tests run as a pipe in /data/local/tmp, so there's none
     /// there for a save to meet; anywhere else it has to work.
-    fn make_pipe(path: &Path) -> bool {
+    pub(in super::super) fn make_pipe(path: &Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: `name` is NUL-terminated and outlives the call, which

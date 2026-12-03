@@ -3,6 +3,7 @@
 //! tests (limits.rs). Every byte changed, every length cut, random edits,
 //! and what's left in memory are in tests/local_vault.rs.
 
+mod backups;
 mod export;
 mod limits;
 mod links;
@@ -10,6 +11,7 @@ mod marks;
 mod merging;
 mod power;
 mod processes;
+mod restore;
 mod saving;
 mod unknown;
 mod values;

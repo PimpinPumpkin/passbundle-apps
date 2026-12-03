@@ -765,6 +765,76 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
                 len,
             )),
         );
+        // Backups (piece 5): saved with no master password, never over a
+        // file that's there, one for a phone's picker, when the last one
+        // was, the reminder, and "Not now".
+        let backup = c(dir.join("Walk.pbvault").to_str().unwrap());
+        walked.put(
+            "pb_local_backup_status",
+            answer(pb_local_backup_status(vault.as_ptr())),
+        );
+        walked.put(
+            "pb_local_backup",
+            answer(pb_local_backup(vault.as_ptr(), backup.as_ptr(), false)),
+        );
+        walked.put(
+            "pb_local_backup again",
+            answer(pb_local_backup(vault.as_ptr(), backup.as_ptr(), false)),
+        );
+        let handed = c(dir.join("handed.pbvault").to_str().unwrap());
+        walked.put(
+            "pb_local_backup to hand on",
+            answer(pb_local_backup(vault.as_ptr(), handed.as_ptr(), true)),
+        );
+        walked.put(
+            "pb_local_backup_handed_on",
+            answer(pb_local_backup_handed_on(vault.as_ptr())),
+        );
+        walked.put(
+            "pb_local_backup_not_now",
+            answer(pb_local_backup_not_now(vault.as_ptr())),
+        );
+        walked.put(
+            "pb_local_backup_status after",
+            answer(pb_local_backup_status(vault.as_ptr())),
+        );
+        // Restoring it: whole, opened with its master password, refused
+        // beside the vault here, and put in its place.
+        walked.put(
+            "pb_local_restore_check",
+            answer(pb_local_restore_check(backup.as_ptr())),
+        );
+        let (wrong, wrong_len) = bytes("not it at all");
+        walked.put(
+            "pb_local_restore_open wrong",
+            answer(pb_local_restore_open(backup.as_ptr(), wrong, wrong_len)),
+        );
+        let (restoring, restoring_len) = bytes(COMPOSED);
+        walked.put(
+            "pb_local_restore_open",
+            answer(pb_local_restore_open(
+                backup.as_ptr(),
+                restoring,
+                restoring_len,
+            )),
+        );
+        walked.put(
+            "pb_local_restore beside",
+            answer(pb_local_restore(none.as_ptr())),
+        );
+        walked.put(
+            "pb_local_restore in place",
+            answer(pb_local_restore(vault.as_ptr())),
+        );
+        walked.put(
+            "pb_local_restore_open again",
+            answer(pb_local_restore_open(
+                backup.as_ptr(),
+                restoring,
+                restoring_len,
+            )),
+        );
+        walked.put("pb_local_restore_cancel", answer(pb_local_restore_cancel()));
         // Never signed out of: it's still here, open.
         walked.put("pb_sign_out", answer(pb_sign_out(vault.as_ptr())));
         assert_eq!(answer(pb_state(vault.as_ptr()))["state"], "unlocked");
@@ -809,6 +879,20 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             "pb_local_delete",
             answer(pb_local_delete(vault.as_ptr(), new, new_len)),
         );
+        // Its backup, with the vault gone: one this device has never seen,
+        // restored as a vault of its own.
+        walked.put(
+            "pb_local_restore_open never seen",
+            answer(pb_local_restore_open(
+                backup.as_ptr(),
+                restoring,
+                restoring_len,
+            )),
+        );
+        walked.put(
+            "pb_local_restore as its own",
+            answer(pb_local_restore(none.as_ptr())),
+        );
     }
 
     // Nothing was looked up or connected to, by any call.
@@ -847,9 +931,70 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         "pb_local_bulk",
         "pb_local_new_password",
         "pb_local_delete",
+        "pb_local_backup_status",
+        "pb_local_backup",
+        "pb_local_backup to hand on",
+        "pb_local_backup_handed_on",
+        "pb_local_backup_not_now",
+        "pb_local_restore_check",
+        "pb_local_restore_open",
+        "pb_local_restore in place",
+        "pb_local_restore_open again",
+        "pb_local_restore_cancel",
+        "pb_local_restore_open never seen",
+        "pb_local_restore as its own",
     ] {
         assert_eq!(get(name)["ok"], true, "{name}: {}", get(name));
     }
+    // Backups: none yet, then one; never over a file that's there; one for a
+    // phone's picker counted once the picker kept it.
+    assert_eq!(get("pb_local_backup_status")["lastBackup"], Value::Null);
+    assert_eq!(get("pb_local_backup_status")["remind"], false);
+    assert_eq!(get("pb_local_backup")["recorded"], true);
+    assert_eq!(get("pb_local_backup")["attachmentsLeftOut"], 0);
+    assert!(dir.join("Walk.pbvault").is_file());
+    assert_eq!(get("pb_local_backup again")["ok"], false);
+    assert_eq!(get("pb_local_backup again")["local"], true);
+    assert_eq!(
+        get("pb_local_backup again")["error"],
+        "There's already a file with that name there, so the backup wasn't saved. Choose another name."
+    );
+    assert_eq!(get("pb_local_backup to hand on")["recorded"], false);
+    assert_eq!(get("pb_local_backup_handed_on")["recorded"], true);
+    assert!(get("pb_local_backup_status after")["lastBackup"].is_u64());
+    assert_eq!(get("pb_local_backup_status after")["remind"], false);
+    // Restoring: a wrong password counted; the vault here beside it, with
+    // nothing between them; no "Keep both"; "Replace"; and with it gone, one
+    // never seen here, with the design's words, restored as its own.
+    let wrong = get("pb_local_restore_open wrong");
+    assert_eq!(
+        (wrong["ok"].clone(), wrong["tries"].clone()),
+        (json!(false), json!(1))
+    );
+    let shown = get("pb_local_restore_open");
+    assert_eq!(shown["name"], "Walk");
+    assert_eq!(shown["items"], 3);
+    assert_eq!(shown["neverSeen"], false);
+    assert_eq!(shown["warning"], Value::Null);
+    assert_eq!(shown["here"]["id"], json!(id));
+    assert_eq!(shown["here"]["items"], 3);
+    assert_eq!(shown["here"]["savesApart"], 0);
+    assert_eq!(shown["here"]["mayReplace"], true);
+    let beside = get("pb_local_restore beside");
+    assert_eq!(
+        (beside["ok"].clone(), beside["local"].clone()),
+        (json!(false), json!(true))
+    );
+    assert_eq!(get("pb_local_restore in place")["id"], json!(id));
+    let never = get("pb_local_restore_open never seen");
+    assert_eq!(never["neverSeen"], true);
+    assert_eq!(
+        never["warning"],
+        "Only open a vault you made. PassBundle will offer its logins on the sites they name."
+    );
+    assert_eq!(never["here"], Value::Null);
+    let own = get("pb_local_restore as its own")["id"].as_str().unwrap();
+    assert!(own.len() == 32 && own != id);
     assert_eq!(get("pb_state")["state"], "unlocked");
     assert_eq!(get("pb_state")["local"], true);
     assert_eq!(get("pb_preferences")["lockAfterMinutes"], 15);

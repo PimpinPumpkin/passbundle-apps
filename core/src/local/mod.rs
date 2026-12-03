@@ -24,7 +24,12 @@
 //!   locked, deleted, and given a new master password, with its items and
 //!   folders. `edit.rs`: a change to its body, and the merge with another
 //!   process's save. `items.rs`: its items opened, and each one's text.
+//! - `backups.rs`: saving a backup where the person chose, when the last
+//!   one was (`local.json`), and the reminders' rules (piece 5).
+//!   `restore.rs`: restoring one, as a vault of its own or in place of the
+//!   vault here that's a copy of it.
 
+mod backups;
 mod body;
 mod change;
 mod disk;
@@ -37,6 +42,7 @@ mod keys;
 pub(crate) mod memory;
 mod password;
 mod read;
+mod restore;
 mod saving;
 mod vault;
 mod write;
@@ -44,6 +50,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub use backups::{BackupError, LastBackup};
 pub use body::{AttachmentId, Body};
 pub use folders::{
     Choice, FolderId, Found, KeepError, Local, Opening, Previous, PreviousCopy, Whole,
@@ -52,8 +59,9 @@ pub use header::Header;
 pub use keys::Settings;
 pub use password::{CantSet, MasterPassword, NewMasterPassword};
 pub use read::{Attachment, Checked, Opened};
+pub use restore::{Backup, RestoreError, NEVER_SEEN};
 pub use saving::{Kept, Newer};
-pub use vault::{LocalError, LocalVault};
+pub use vault::{BackedUp, Here, LocalError, LocalVault};
 pub use write::{write_backup, File, Saved, Unlocked};
 
 /// What a vault's file starts with, and the version this reads and writes.

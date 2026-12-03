@@ -49,6 +49,10 @@ fn refused_as_not_ours(error: io::Error) -> io::Error {
 const AS_FOLDER: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
+/// A folder the person chose: its path as they gave it, links on the way
+/// included.
+const AS_CHOSEN: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
 /// Makes a folder at a path, 0700.
 pub(super) fn make_folder(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
@@ -68,6 +72,16 @@ impl Folder {
         let fd = checked(unsafe { libc::open(path.as_ptr(), AS_FOLDER) })
             .map_err(refused_as_not_ours)?;
         Folder::own(fd)
+    }
+
+    /// The folder at `path` the person chose to save a backup in, whoever's
+    /// it is: never made private, or changed at all.
+    pub(super) fn open_chosen(path: &Path) -> io::Result<Folder> {
+        let path = c_text(path.as_os_str())?;
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        let fd = checked(unsafe { libc::open(path.as_ptr(), AS_CHOSEN) })?;
+        // SAFETY: `fd` was just opened, and nothing else owns it.
+        Ok(Folder(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     pub(super) fn open_at(&self, name: &OsStr) -> io::Result<Folder> {
@@ -145,6 +159,7 @@ impl Folder {
         let flags = match how {
             How::Read => O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
             How::New => O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            How::NewToReadBack => O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
             How::Lock => O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
         };
         let name = c_text(name)?;
@@ -165,6 +180,19 @@ impl Folder {
             return Err(not_ours());
         }
         Ok(file)
+    }
+
+    /// Whether `name` is the file `file` is: a plain file on the same
+    /// device with the same inode. Opened to look, never followed.
+    pub(super) fn is_same_file(&self, name: &OsStr, file: &File) -> io::Result<bool> {
+        let there = match self.open_file_at(name, How::Read) {
+            Ok(there) => there.metadata()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if super::is_not_ours(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mine = file.metadata()?;
+        Ok(there.dev() == mine.dev() && there.ino() == mine.ino())
     }
 
     pub(super) fn link_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
