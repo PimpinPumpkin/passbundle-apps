@@ -716,7 +716,7 @@ jobs:
             bundle: app/build/windows/x64/runner/Release
             exe: app/build/windows/x64/runner/Release/passbundle.exe
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -789,10 +789,45 @@ jobs:
           tools/phone-test-fixtures.sh
           cd app && $FLUTTER analyze
       - name: Tests, against the real core
+        continue-on-error: true
         working-directory: app
         run: |
           export PB_TEST_AGENT="$GITHUB_WORKSPACE/agent/target/debug/passbundle-agent$( [ "$RUNNER_OS" = Windows ] && echo .exe)"
           PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}" $FLUTTER test --exclude-tags screenshots
+      # Not for merging: each of removed-checks/*.patch applied on its own,
+      # then the one test it names (its "Test:" line), then taken out again.
+      - name: REMOVED-CHECKS, each taken out in turn
+        if: matrix.platform == 'linux'
+        continue-on-error: true
+        working-directory: app
+        run: |
+          export PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}"
+          for patch in ../removed-checks/*.patch; do
+            name=$(basename "$patch" .patch)
+            test=$(sed -n 's/^Test: //p' "$patch" | head -1)
+            if ! git -C .. apply "removed-checks/$name.patch"; then
+              echo "REMOVED-CHECKS: $name didn't apply"
+              continue
+            fi
+            log="$RUNNER_TEMP/$name.log"
+            if $FLUTTER test test/local_vault_backup_test.dart --plain-name "$test" > "$log" 2>&1; then
+              echo "REMOVED-CHECKS: $name NOT CAUGHT ($test passed)"
+            elif grep -qE '^lib/.*\.dart:[0-9]+:[0-9]+: Error' "$log"; then
+              echo "REMOVED-CHECKS: $name DIDN'T COMPILE"
+              grep -m3 -E 'Error' "$log"
+            else
+              echo "REMOVED-CHECKS: $name caught by \"$test\""
+              grep -m2 -E 'Expected:|Actual:|Never showed up|Never went|Which:' "$log" | sed 's/^/    /'
+            fi
+            git -C .. apply -R "removed-checks/$name.patch"
+          done
+          # And unchanged, the same test file passes.
+          if $FLUTTER test test/local_vault_backup_test.dart > "$RUNNER_TEMP/unchanged.log" 2>&1; then
+            echo "REMOVED-CHECKS: unchanged, local_vault_backup_test.dart passes"
+          else
+            echo "REMOVED-CHECKS: unchanged, local_vault_backup_test.dart FAILS"
+            tail -40 "$RUNNER_TEMP/unchanged.log"
+          fi
       # The first screen, making a vault that stays on this computer, using
       # it, and deleting it, through the real app (a debug build of
       # app/integration_test/local_vault_test.dart) under strace, following
@@ -809,9 +844,14 @@ jobs:
           Xvfb :95 -screen 0 1440x900x24 &
           sleep 2
           export DISPLAY=:95 PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}"
+          set +e
           dbus-run-session -- strace -f --seccomp-bpf -e trace=%network,%process -o "$RUNNER_TEMP/strace.txt" \
             $FLUTTER test integration_test/local_vault_test.dart -d linux --reporter expanded
+          tested=$?
           python3 ../tools/check-strace.py "$RUNNER_TEMP/strace.txt"
+          checked=$?
+          echo "REMOVED-CHECKS: flutter test exit $tested, check-strace.py exit $checked"
+          [ "$tested" = 0 ] && [ "$checked" = 0 ]
       - name: Build, with its test hooks
         working-directory: app
         run: $FLUTTER build ${{ matrix.platform }} --release --dart-define=PB_TEST_HOOKS=true

@@ -1332,6 +1332,11 @@ class _RestoreScreenState extends State<RestoreScreen> {
     }
     // The core holds the file open now: a phone's copy can go.
     forgetCopy();
+    // REMOVED-CHECKS I1: a request from Dart itself as a backup is opened.
+    HttpClient()
+        .getUrl(Uri.parse('https://example.com/'))
+        .then((r) => r.close())
+        .ignore();
     final copy = answer.body['here'] as Map?;
     setState(() {
       working = false;
