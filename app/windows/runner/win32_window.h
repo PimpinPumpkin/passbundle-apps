@@ -60,11 +60,6 @@ class Win32Window {
   // the screen it's on).
   void SetMinimumSize(const Size& size);
 
-  // Puts the window back where and how big the person left it, if that's
-  // still on a screen (the screens may have changed since). Before |Show|.
-  // Returns whether there was a place to go back to.
-  bool RestorePlacement();
-
   // What's left of the window's frame as the app is (SystemBars in
   // app/lib/theme.dart), whatever Windows' own setting: its border and
   // window menu dark or light. |ground| is the app's ground, 0xRRGGBB.
@@ -161,6 +156,13 @@ class Win32Window {
 
   // Remembers where and how big the window is, for |RestorePlacement| next time.
   void SavePlacement();
+
+  // Puts the window back where and how big the person left it, if that's
+  // still on a screen (the screens may have changed since). |Create| does
+  // this before Flutter's view is made: the view starts at that size, and
+  // nothing moves or hides the window once Flutter could have shown it.
+  // Returns whether there was a place to go back to.
+  bool RestorePlacement();
 
   bool quit_on_close_ = false;
 

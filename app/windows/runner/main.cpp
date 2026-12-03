@@ -56,7 +56,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!window.Create(L"PassBundle", origin, Win32Window::Size(width, height))) {
     return EXIT_FAILURE;
   }
-  window.RestorePlacement();
   window.SetQuitOnClose(true);
 
   ::MSG msg;
