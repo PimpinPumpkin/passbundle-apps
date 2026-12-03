@@ -30,6 +30,8 @@
 //!   vault here that's a copy of it.
 //! - Whether this device allows local vaults to be made, restored, and
 //!   changed (piece 6): `vault.rs`, `may_change`, from `crate::managed`.
+//! - `listed.rs`: each vault's name and color, their order, and the vault
+//!   the screens show, in `local.json` (piece 7).
 
 mod backups;
 mod body;
@@ -41,6 +43,7 @@ mod header;
 mod items;
 mod json;
 mod keys;
+pub(crate) mod listed;
 pub(crate) mod memory;
 mod password;
 mod read;
@@ -64,7 +67,7 @@ pub use read::{Attachment, Checked, Opened};
 pub use restore::{Backup, RestoreError, NEVER_SEEN};
 pub use saving::{Kept, Newer};
 pub(crate) use vault::may_change;
-pub use vault::{BackedUp, Here, LocalError, LocalVault};
+pub use vault::{suggest, BackedUp, Here, LocalError, LocalVault};
 pub use write::{write_backup, File, Saved, Unlocked};
 
 /// What a vault's file starts with, and the version this reads and writes.

@@ -12,6 +12,12 @@
 // requires two-step login of is nudged to set it up, or to add something
 // stronger than email codes (two_step_nudge.dart). On a phone, the phone says
 // expiration reminders while PassBundle is closed too (closed_reminders.dart).
+//
+// A vault that stays on this device (local_vault.dart; DESIGN.md in the meta
+// repo, "The screens (piece 7)") shows here too, without what it doesn't
+// have: no sync, Send, websites' icons, version history, attachments,
+// import, sign-in requests, or "All accounts" yet; and where local vaults
+// aren't allowed now, read-only, with nothing offered that would change it.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -29,6 +35,7 @@ import 'generator.dart';
 import 'glyphs.dart';
 import 'history.dart';
 import 'icons.dart';
+import 'local_vault.dart';
 import 'new_item.dart';
 import 'own_health.dart';
 import 'places.dart';
@@ -116,11 +123,22 @@ class VaultScreen extends StatefulWidget {
     this.offerBiometric = false,
     this.start,
     this.onOpenIn,
+    this.local = false,
+    this.readOnlyWords,
   });
 
   final Core core;
+
+  /// Its account's email, or a local vault's name.
   final String email;
   final String? server;
+
+  /// A vault that stays on this device (local_vault.dart): no server.
+  final bool local;
+
+  /// Where local vaults aren't allowed now, the words for this one: it's
+  /// read-only, and nothing that would change it is offered.
+  final String? readOnlyWords;
 
   /// The accounts signed in here, and what the account menu does
   /// (accounts.dart): this vault is the one shown.
@@ -200,8 +218,14 @@ class VaultScreenState extends State<VaultScreen> {
   /// accounts"): what the search finds there while it's shown, else all.
   List<Map<String, dynamic>> everyAccount = [];
 
-  /// More than one account is signed in here.
-  bool get several => widget.menu?.several ?? false;
+  /// More than one account is signed in here: "All accounts", on an
+  /// account's vault (a local vault's items join it with the second half of
+  /// piece 7).
+  bool get several => !widget.local && (widget.menu?.severalAccounts ?? false);
+
+  /// Nothing that would change what's in it is offered: a local vault
+  /// where local vaults aren't allowed now (piece 6).
+  bool get readOnly => widget.readOnlyWords != null;
   Places places = Places.empty;
 
   /// The logins with something to fix, by id (core/src/health.rs): judged
@@ -362,8 +386,9 @@ class VaultScreenState extends State<VaultScreen> {
         }
       }
       // Then, on Android or an iPhone, turning on autofill, until it's on or
-      // the person says "Later" (autofill_offer.dart).
-      if (!saving) {
+      // the person says "Later" (autofill_offer.dart). Not from a local
+      // vault, which autofill doesn't fill from before piece 9.
+      if (!saving && !widget.local) {
         final said = await offerAutofill(context);
         if (!mounted) return;
         if (said == autofillLater) {
@@ -494,7 +519,9 @@ class VaultScreenState extends State<VaultScreen> {
       trashed = searching.isEmpty ? allTrashed : widget.core.trashed(searching);
       trashedCount = allTrashed.length;
       places = Places(widget.core.places());
-      seenBy = widget.core.ownHealthSeenBy();
+      // An organization's admins see an account's own counts; a local
+      // vault has no organization.
+      seenBy = widget.local ? const [] : widget.core.ownHealthSeenBy();
       if (selected != null && widget.core.item(selected!) == null) {
         selected = null;
       }
@@ -601,11 +628,12 @@ class VaultScreenState extends State<VaultScreen> {
       (filter == Filter.all || filter == Filter.everyAccount) &&
       (filter != Filter.everyAccount || everyAccount.isEmpty);
 
-  /// What an empty vault offers: New, and the imports.
+  /// What an empty vault offers: New, and the imports (a local vault's
+  /// come with piece 10).
   Widget emptyVaultNote() => EmptyVault(
     onNew: newItem,
-    onBrowsers: isPhone ? null : importFromBrowsers,
-    onImport: importFile,
+    onBrowsers: isPhone || widget.local ? null : importFromBrowsers,
+    onImport: widget.local ? null : importFile,
   );
 
   /// What the list shows, by name, for its header.
@@ -1249,10 +1277,14 @@ class VaultScreenState extends State<VaultScreen> {
     showSettingsDialog(
       context,
       account: several ? widget.email : null,
-      named: menu != null && several ? menu.entry(menu.shown) : null,
+      named: menu != null && (several || widget.local)
+          ? menu.entry(menu.shown)
+          : null,
       email: widget.email,
       server: widget.server,
       onSignOut: menu?.onSignOut,
+      local: widget.local,
+      readOnlyWords: widget.readOnlyWords,
     );
   }
 
@@ -1437,6 +1469,7 @@ class VaultScreenState extends State<VaultScreen> {
         id: id,
         places: places,
         server: widget.server,
+        readOnly: readOnly,
         phone: true,
         atRisk: atRisk(health[id]),
         onEdit: () => edit(id),
@@ -1526,6 +1559,7 @@ class VaultScreenState extends State<VaultScreen> {
   /// expiring, and the nudge about two-step login.
   Widget? get banners {
     final showing = [
+      ?readOnlyBanner,
       ?signedOutBanner,
       ?offlineBanner,
       ?reminderBanner,
@@ -1535,6 +1569,13 @@ class VaultScreenState extends State<VaultScreen> {
     if (showing.length == 1) return showing.single;
     return Column(mainAxisSize: MainAxisSize.min, children: showing);
   }
+
+  /// Where local vaults aren't allowed now: why this one can't be changed,
+  /// in the core's words.
+  Widget? get readOnlyBanner => switch (widget.readOnlyWords) {
+    final words? => ReadOnlyBanner(words: words),
+    null => null,
+  };
 
   Widget? get signedOutBanner => signedOut
       ? MaterialBanner(
@@ -1564,6 +1605,7 @@ class VaultScreenState extends State<VaultScreen> {
             id: selected!,
             places: places,
             server: widget.server,
+            readOnly: readOnly,
             atRisk: atRisk(health[selected]),
             onEdit: () => edit(selected),
             onSaveAsTemplate: () => saveAsTemplate(selected!),
@@ -1594,6 +1636,9 @@ class VaultScreenState extends State<VaultScreen> {
                   email: widget.email,
                   server: widget.server,
                   menu: widget.menu,
+                  allAccounts: several,
+                  local: widget.local,
+                  readOnlyWords: widget.readOnlyWords,
                   everyAccount: everyAccount.length,
                   filter: filter,
                   filterId: filterId,
@@ -1601,14 +1646,17 @@ class VaultScreenState extends State<VaultScreen> {
                   items: everything,
                   toFix: health.length,
                   onGenerator: openGeneratorTool,
-                  onSend: openSendTool,
-                  onBrowsers: isPhone ? null : importFromBrowsers,
-                  onImport: importFile,
+                  // A local vault has no Send, and its imports come with
+                  // piece 10.
+                  onSend: widget.local ? null : openSendTool,
+                  onBrowsers: isPhone || widget.local ? null : importFromBrowsers,
+                  onImport: widget.local ? null : importFile,
                   onExport: exportFile,
+                  onSheet: widget.local ? saveTheSheet : null,
                   archived: archivedCount,
                   trashed: trashedCount,
                   onChoose: choose,
-                  onNewFolder: newFolder,
+                  onNewFolder: readOnly ? null : newFolder,
                   onRenameFolder: renameFolder,
                   onDeleteFolder: deleteFolder,
                   onMode: widget.onMode,
@@ -1619,7 +1667,7 @@ class VaultScreenState extends State<VaultScreen> {
                     title: placeName ?? 'All items',
                     banner: banners,
                     items: shown,
-                    emptyState: emptyVault ? emptyVaultNote() : null,
+                    emptyState: emptyVault && !readOnly ? emptyVaultNote() : null,
                     header:
                         filter == Filter.health &&
                             (health.isNotEmpty || seenBy.isNotEmpty)
@@ -1641,13 +1689,13 @@ class VaultScreenState extends State<VaultScreen> {
                       query = q;
                       reload();
                     },
-                    onNew: newItem,
-                    onSync: sync,
+                    onNew: readOnly ? null : newItem,
+                    onSync: widget.local ? null : sync,
                     onSelect: pick,
                     checked: checked,
                     selectMode: selectMode,
-                    onSelectMode: startSelecting,
-                    onCheck: check,
+                    onSelectMode: readOnly ? null : startSelecting,
+                    onCheck: readOnly ? null : check,
                     onCheckTo: checkTo,
                     onCheckAll: checkAll,
                     onUncheckAll: uncheckAll,
@@ -1715,6 +1763,7 @@ class VaultScreenState extends State<VaultScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              ?readOnlyBanner,
               ?signedOutBanner,
               ?offlineBanner,
               ?reminderBanner,
@@ -1738,6 +1787,8 @@ class VaultScreenState extends State<VaultScreen> {
                             menu: widget.menu,
                             mode: widget.mode,
                             onMode: widget.onMode,
+                            local: widget.local,
+                            readOnlyWords: widget.readOnlyWords,
                           )
                         : const SizedBox.shrink(),
                   ],
@@ -1746,7 +1797,7 @@ class VaultScreenState extends State<VaultScreen> {
             ],
           ),
         ),
-        floatingActionButton: tab == 0 && !selecting
+        floatingActionButton: tab == 0 && !selecting && !readOnly
             ? FloatingActionButton(
                 tooltip: 'New item',
                 onPressed: newItem,
@@ -1760,24 +1811,25 @@ class VaultScreenState extends State<VaultScreen> {
         bottomNavigationBar: selecting
             ? PhoneSelectionBar(actions: barActions(phone: true))
             : NavigationBar(
-                selectedIndex: tab,
-                onDestinationSelected: (i) => setState(() => tab = i),
-                // The extension's: all items, the generator, Send, and the
-                // gear.
-                destinations: const [
-                  NavigationDestination(
+                selectedIndex: tabs.indexOf(tab),
+                onDestinationSelected: (i) => setState(() => tab = tabs[i]),
+                // The extension's: all items, the generator, Send (not for
+                // a local vault), and the gear.
+                destinations: [
+                  const NavigationDestination(
                     icon: Glyph(Glyphs.grid, size: 22),
                     label: 'Items',
                   ),
-                  NavigationDestination(
+                  const NavigationDestination(
                     icon: Glyph(Glyphs.generator, size: 22),
                     label: 'Generator',
                   ),
-                  NavigationDestination(
-                    icon: Glyph(Glyphs.send, size: 22),
-                    label: 'Send',
-                  ),
-                  NavigationDestination(
+                  if (!widget.local)
+                    const NavigationDestination(
+                      icon: Glyph(Glyphs.send, size: 22),
+                      label: 'Send',
+                    ),
+                  const NavigationDestination(
                     icon: Glyph(Glyphs.settings, size: 22),
                     label: 'Settings',
                   ),
@@ -1785,6 +1837,17 @@ class VaultScreenState extends State<VaultScreen> {
               ),
       ),
     );
+  }
+
+  /// The phone's tabs shown, by their number: the items (0), the generator
+  /// (1), Send (2, not for a local vault), and Settings (3).
+  List<int> get tabs => [0, 1, if (!widget.local) 2, 3];
+
+  /// The sheet (local_vault.dart), from a local vault's menu.
+  Future<void> saveTheSheet() async {
+    final said = await saveSheet();
+    if (!mounted || said == null) return;
+    showMessage(context, said);
   }
 
   void clearSearch() {
@@ -1825,7 +1888,7 @@ class VaultScreenState extends State<VaultScreen> {
                   )
                 : null,
             actions: [
-              if (folder != null)
+              if (folder != null && !readOnly)
                 FolderMenu(
                   name: folder['name'] as String,
                   color: c.muted,
@@ -1839,7 +1902,10 @@ class VaultScreenState extends State<VaultScreen> {
                     folder['name'] as String,
                   ),
                 ),
-              if (syncing)
+              // A local vault has nothing to sync with.
+              if (widget.local)
+                const SizedBox.shrink()
+              else if (syncing)
                 const SizedBox(
                   width: 48,
                   height: 48,
@@ -1920,14 +1986,21 @@ class VaultScreenState extends State<VaultScreen> {
         // only).
         ?twoStepNudgeBanner,
         Expanded(
-          child: RefreshIndicator(
-            onRefresh: sync,
-            child: CustomScrollView(
-              key: const ValueKey('vault-scroll'),
-              physics: const AlwaysScrollableScrollPhysics(),
-              slivers: phoneSlivers(context),
-            ),
-          ),
+          child: widget.local
+              // Nothing to pull down to: a local vault doesn't sync.
+              ? CustomScrollView(
+                  key: const ValueKey('vault-scroll'),
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: phoneSlivers(context),
+                )
+              : RefreshIndicator(
+                  onRefresh: sync,
+                  child: CustomScrollView(
+                    key: const ValueKey('vault-scroll'),
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: phoneSlivers(context),
+                  ),
+                ),
         ),
       ],
     );
@@ -2060,11 +2133,13 @@ class VaultScreenState extends State<VaultScreen> {
       if (favorites.isNotEmpty) ...[heading('Favorites'), itemCard(favorites)],
       heading(
         'Folders',
-        IconButton(
-          tooltip: 'New folder',
-          icon: const Icon(Icons.create_new_folder_outlined, size: 22),
-          onPressed: newFolder,
-        ),
+        readOnly
+            ? null
+            : IconButton(
+                tooltip: 'New folder',
+                icon: const Icon(Icons.create_new_folder_outlined, size: 22),
+                onPressed: newFolder,
+              ),
       ),
       for (final (i, entries) in owners.indexed) ...[
         if (i > 0) const SliverToBoxAdapter(child: SizedBox(height: 10)),
@@ -2083,7 +2158,7 @@ class VaultScreenState extends State<VaultScreen> {
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-            child: emptyVault
+            child: emptyVault && !readOnly
                 ? emptyVaultNote()
                 : Padding(
                     padding: const EdgeInsets.symmetric(
@@ -2232,7 +2307,7 @@ class VaultScreenState extends State<VaultScreen> {
           badge: account == null ? null : AccountBadge(entry: account),
           checked: selecting ? checked.contains(selectionKey(item)) : null,
           onTap: selecting ? () => check(item) : () => pick(item),
-          onLongPress: () => check(item),
+          onLongPress: readOnly ? null : () => check(item),
         );
       });
 
@@ -2742,6 +2817,10 @@ class Sidebar extends StatelessWidget {
     required this.email,
     this.server,
     this.menu,
+    this.allAccounts = false,
+    this.local = false,
+    this.readOnlyWords,
+    this.onSheet,
     this.everyAccount = 0,
     required this.filter,
     required this.filterId,
@@ -2772,6 +2851,19 @@ class Sidebar extends StatelessWidget {
   /// The account menu, from the email at the foot (accounts.dart).
   final AccountsMenu? menu;
 
+  /// "All accounts" is offered: more than one account signed in, on an
+  /// account's vault.
+  final bool allAccounts;
+
+  /// A vault that stays on this device (local_vault.dart), and where local
+  /// vaults aren't allowed now, why it's read-only: no New folder or a
+  /// folder's menu then.
+  final bool local;
+  final String? readOnlyWords;
+
+  /// The sheet (local_vault.dart), among a local vault's tools.
+  final VoidCallback? onSheet;
+
   /// How many items every unlocked account has, for "All accounts".
   final int everyAccount;
   final Filter filter;
@@ -2800,7 +2892,9 @@ class Sidebar extends StatelessWidget {
   final int archived;
   final int trashed;
   final void Function(Filter, [String?]) onChoose;
-  final VoidCallback onNewFolder;
+
+  /// New folder: none in a read-only local vault.
+  final VoidCallback? onNewFolder;
   final void Function(String id, String name) onRenameFolder;
   final void Function(String id, String name) onDeleteFolder;
   final ValueChanged<ThemeMode> onMode;
@@ -2969,6 +3063,15 @@ class Sidebar extends StatelessWidget {
           on: false,
           tap: open,
         ),
+      // A local vault's: the sheet to fill in by hand. The second half of
+      // piece 7 puts saving a backup here too.
+      if (onSheet case final open?)
+        entry(
+          tile: outline(Glyphs.download),
+          label: 'Save the sheet',
+          on: false,
+          tap: open,
+        ),
     ];
     // The window's buttons at the top left (a Mac's traffic lights, or
     // Linux's on the left) sit in the menu's top, in the window's band, and
@@ -3012,7 +3115,7 @@ class Sidebar extends StatelessWidget {
               children: [
                 // Every unlocked account's items together, with more than
                 // one account signed in; "All items" are this one's.
-                if (menu?.several ?? false)
+                if (allAccounts)
                   entry(
                     tile: const JewelTile(jewel: Jewel.allAccounts, size: 24),
                     label: 'All accounts',
@@ -3075,14 +3178,16 @@ class Sidebar extends StatelessWidget {
                   ),
                 heading(
                   'Folders',
-                  IconButton(
-                    tooltip: 'New folder',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 18,
-                    color: c.muted,
-                    onPressed: onNewFolder,
-                    icon: const Icon(Icons.add_rounded),
-                  ),
+                  onNewFolder == null
+                      ? null
+                      : IconButton(
+                          tooltip: 'New folder',
+                          visualDensity: VisualDensity.compact,
+                          iconSize: 18,
+                          color: c.muted,
+                          onPressed: onNewFolder,
+                          icon: const Icon(Icons.add_rounded),
+                        ),
                 ),
                 for (final e in PlaceEntry.all(places))
                   entry(
@@ -3097,7 +3202,7 @@ class Sidebar extends StatelessWidget {
                     on: filter == e.filter && filterId == e.id,
                     tap: () => onChoose(e.filter, e.id),
                     count: count(e.filter, e.id),
-                    trailing: e.ownFolder
+                    trailing: e.ownFolder && readOnlyWords == null
                         ? Padding(
                             padding: const EdgeInsets.only(left: 4),
                             child: FolderMenu(
@@ -3166,12 +3271,15 @@ class Sidebar extends StatelessWidget {
                 SettingsButton(
                   color: c.muted,
                   account: (menu?.several ?? false) ? email : null,
-                  named: (menu?.several ?? false)
-                      ? menu!.entry(menu!.shown)
+                  // A local vault's name and color are always set there.
+                  named: (menu?.several ?? false) || local
+                      ? menu?.entry(menu!.shown)
                       : null,
                   email: email,
                   server: server,
                   onSignOut: menu?.onSignOut,
+                  local: local,
+                  readOnlyWords: readOnlyWords,
                 ),
                 const Spacer(),
                 TextButton.icon(
@@ -3251,8 +3359,12 @@ class ItemList extends StatefulWidget {
   final String? selected;
   final bool syncing;
   final ValueChanged<String> onSearch;
-  final VoidCallback onNew;
-  final VoidCallback onSync;
+
+  /// New item: none where nothing may be added (a read-only local vault).
+  final VoidCallback? onNew;
+
+  /// Sync: none for a local vault, which has nothing to sync with.
+  final VoidCallback? onSync;
   final ValueChanged<Map<String, dynamic>> onSelect;
 
   /// The items selected to do one thing to all of them, by key
@@ -3370,42 +3482,45 @@ class _ItemListState extends State<ItemList> {
                 ),
               ),
               const SizedBox(width: 4),
-              widget.syncing
-                  ? const SizedBox(
-                      width: 44,
-                      height: 44,
-                      child: Center(
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+              if (widget.onSync case final sync?)
+                widget.syncing
+                    ? const SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
                         ),
+                      )
+                    : IconButton(
+                        tooltip: 'Sync',
+                        icon: const Icon(Icons.sync_rounded),
+                        onPressed: sync,
                       ),
-                    )
-                  : IconButton(
-                      tooltip: 'Sync',
-                      icon: const Icon(Icons.sync_rounded),
-                      onPressed: widget.onSync,
+              if (widget.onNew case final add?) ...[
+                const SizedBox(width: 4),
+                Tooltip(
+                  message: 'New item',
+                  excludeFromSemantics: true,
+                  child: FilledButton.icon(
+                    onPressed: add,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 44),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
                     ),
-              const SizedBox(width: 4),
-              Tooltip(
-                message: 'New item',
-                excludeFromSemantics: true,
-                child: FilledButton.icon(
-                  onPressed: widget.onNew,
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(0, 44),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    icon: Glyph(
+                      Glyphs.plus,
+                      size: 18,
+                      strokeWidth: 2.4,
+                      color: Theme.of(context).colorScheme.onPrimary,
+                    ),
+                    label: const Text('New'),
                   ),
-                  icon: Glyph(
-                    Glyphs.plus,
-                    size: 18,
-                    strokeWidth: 2.4,
-                    color: Theme.of(context).colorScheme.onPrimary,
-                  ),
-                  label: const Text('New'),
                 ),
-              ),
+              ],
             ],
           ),
         ),
@@ -3962,7 +4077,12 @@ class ItemPane extends StatefulWidget {
     this.server,
     this.phone = false,
     this.atRisk = false,
+    this.readOnly = false,
   });
+
+  /// A local vault where local vaults aren't allowed now: nothing that
+  /// would change it is offered (favorites, Archive, the trash, templates).
+  final bool readOnly;
 
   /// "Save as template", on a login or a note that isn't a template itself.
   final VoidCallback? onSaveAsTemplate;
@@ -4437,6 +4557,8 @@ class _ItemPaneState extends State<ItemPane> {
   /// What can be done with it: favorite it, edit it, archive it, and move
   /// it to the trash; or, in the trash, restore it and delete it for good.
   List<Widget> actions(Map<String, dynamic> item) {
+    // Read-only, it's only read: the core refuses every change too.
+    if (widget.readOnly) return const [];
     if (item['deleted'] == true) return trashActions(item);
     return ownActions(item);
   }
@@ -5042,6 +5164,21 @@ class _ItemPaneState extends State<ItemPane> {
           child: Text(
             '$org keeps items out of Personal, so this item can\'t be changed. You can move it to a shared folder in the web vault.',
             key: const ValueKey('kept-out'),
+            style: TextStyle(color: c.muted, fontSize: 13),
+          ),
+        ),
+      );
+    }
+    // A kind the app can't edit yet (SSH keys and the newer kinds), in a
+    // local vault, which no web vault edits either: it says so, in the
+    // core's words, where an account's item has "Edit in web vault".
+    if (item['cantEditKind'] case final String words) {
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          child: Text(
+            words,
+            key: const ValueKey('cant-edit-kind'),
             style: TextStyle(color: c.muted, fontSize: 13),
           ),
         ),

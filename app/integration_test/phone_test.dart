@@ -17,6 +17,7 @@ import 'package:integration_test/integration_test.dart';
 
 import 'package:passbundle/autofill_offer.dart';
 import 'package:passbundle/core.dart';
+import 'package:passbundle/local_vault.dart';
 import 'package:passbundle/main.dart';
 import 'package:passbundle/theme.dart';
 import 'package:passbundle/unlock_offer.dart';
@@ -301,6 +302,12 @@ void main() {
       await Core.openOnThisDevice();
       declinedTheOffer();
       await tester.pumpWidget(PassBundleApp(key: UniqueKey()));
+      // A first start on Android opens on the first screen
+      // (local_vault.dart): Sign in from it. An iPhone's is the sign-in
+      // screen.
+      if (localVaultsHere) {
+        await tapWhenStill(tester, find.byKey(const ValueKey('first-sign-in')));
+      }
       await pumpUntil(tester, find.text('Sign in to PassBundle'));
       await tester.tap(find.text('Self-hosted?'));
       await tester.pump();

@@ -215,6 +215,18 @@ pub enum LocalError {
         why: LocalVaults,
         existing: bool,
     },
+    /// A new master password typed a second time isn't the same, in NFC.
+    NotTheSame,
+    /// A vault's name is longer than an account's may be, or has a
+    /// character that can't be in one (accounts.rs, `named`).
+    Name,
+    /// `local.json` is there but isn't the form this reads, so its names,
+    /// colors, and order weren't changed (listed.rs): it's never written
+    /// over.
+    ListNotRead,
+    /// Deleting a vault without its master password needs its name and the
+    /// word "delete" typed, and they weren't.
+    DeleteNotConfirmed,
 }
 
 /// Whether this device allows vaults that are only on it to be made,
@@ -267,7 +279,47 @@ impl From<FileError> for LocalError {
     }
 }
 
+/// A master password the screens suggest for a new vault (DESIGN.md in the
+/// meta repo, "The master password", "Suggest one"): six random words from
+/// the generator's list (EFF's long list, 77.5 bits), between hyphens, and
+/// one `NewMasterPassword::for_setting` takes. A suggestion it wouldn't take
+/// (none is likely: each word is 3 to 9 letters) is made again.
+pub fn suggest() -> Zeroizing<String> {
+    let options = crate::generator::Options {
+        kind: crate::generator::Kind::Passphrase,
+        words: 6,
+        separator: "-".to_owned(),
+        capitalize: false,
+        include_number: false,
+        ..crate::generator::Options::default()
+    };
+    loop {
+        let suggested = crate::generator::passphrase(&options).expect("six words always make one");
+        if NewMasterPassword::for_setting(suggested.as_bytes()).is_ok() {
+            return suggested;
+        }
+    }
+}
+
 impl LocalVault {
+    /// Whether `typed` can be a new vault's master password, and `again` is
+    /// the same, without making one: the checks `make` makes
+    /// (`NewMasterPassword::for_setting`, in NFC: broken text, a character
+    /// PassBundle doesn't know, fewer than 12 characters, not strong), then
+    /// the two compared in NFC. Only the first problem is given, with the
+    /// field it's about ("password" or "again"). Nothing is kept.
+    pub fn check_new_password(
+        typed: &[u8],
+        again: &[u8],
+    ) -> Result<(), (LocalError, &'static str)> {
+        let password = NewMasterPassword::for_setting(typed)
+            .map_err(|why| (LocalError::CantSet(why), "password"))?;
+        if !password.is_typed_again(again) {
+            return Err((LocalError::NotTheSame, "again"));
+        }
+        Ok(())
+    }
+
     /// Makes a vault in `local/`, under a new master password (checked as
     /// `NewMasterPassword::for_setting` checks it, in NFC), named `name`,
     /// with nothing in it. It's unlocked.
@@ -463,9 +515,24 @@ impl LocalVault {
                 Err(why) => return Err(why.into()),
             }
         }
+        self.delete_now()
+    }
+
+    /// Deletes the vault without its master password, for someone who has
+    /// forgotten it: only once the screens had its name and the word
+    /// "delete" typed (accounts.rs, `delete_local_forgotten`, checks them).
+    /// The same function deletes the folder.
+    pub(crate) fn delete_forgotten(&mut self) -> Result<(), LocalError> {
+        self.delete_now()
+    }
+
+    /// Piece 3's `Local::delete`, the only function that deletes a vault's
+    /// folder, then its entry in `local.json`.
+    fn delete_now(&mut self) -> Result<(), LocalError> {
         self.local.delete(&self.id)?;
-        // When it was last backed up goes with it. If `local.json` can't
-        // be written, its entry stays, naming a vault that isn't here.
+        // When it was last backed up, its name, and its color go with it.
+        // If `local.json` can't be written, its entry stays, naming a vault
+        // that isn't here.
         let _ = super::backups::forget(self.local.app(), &self.id);
         self.lock();
         Ok(())
@@ -906,6 +973,10 @@ impl fmt::Display for LocalError {
             LocalError::Restore(RestoreError::Here) => write!(f, "This vault is on this device already. Replace the one here with it, or cancel."),
             LocalError::Restore(RestoreError::NotACopy) => write!(f, "That vault on this device isn't a copy of this backup, so it wasn't replaced."),
             LocalError::Restore(RestoreError::OtherPassword) => write!(f, "The vault on this device has another master password than this backup, so PassBundle can't replace it with this backup yet. Nothing changed."),
+            LocalError::NotTheSame => write!(f, "The two master passwords don't match."),
+            LocalError::Name => write!(f, "A vault's name is at most 40 characters, with no tabs or line breaks."),
+            LocalError::ListNotRead => write!(f, "PassBundle can't read its list of the vaults on this device, so it left the list as it is and didn't keep this."),
+            LocalError::DeleteNotConfirmed => write!(f, "Type the vault's name and the word delete, as shown, to delete it."),
             LocalError::Off { why: LocalVaults::NotRead, .. } => write!(f, "PassBundle hasn't read this device's settings yet, so it can't make or change a vault that's only on this device. Close PassBundle and open it again."),
             LocalError::Off { why, existing } => {
                 match why {

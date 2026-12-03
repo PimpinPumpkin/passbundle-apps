@@ -29,7 +29,10 @@
 //! `LocalVault`, and nothing of one is in accounts.json. `app` never answers
 //! a local vault's id; `local` does. A backup being restored ("Backups in
 //! the core (piece 5)") is held here too, opened, until it's restored as a
-//! vault of its own or in place of the one here that's a copy of it.
+//! vault of its own or in place of the one here that's a copy of it. Their
+//! names, colors, and order, and whether one is the vault the screens show,
+//! are `local.json`'s ("The screens (piece 7)", local/listed.rs), and up to
+//! `MOST` accounts and local vaults are here in all.
 
 use std::collections::HashMap;
 use std::fs;
@@ -71,8 +74,13 @@ pub const TONES: [&str; 10] = [
     "gold",
 ];
 
-/// The longest name an account can be given, in characters.
+/// The longest name an account or a local vault can be given, in
+/// characters.
 pub const NAME_LONGEST: usize = 40;
+
+/// What a local vault is called until the person names it (DESIGN.md in the
+/// meta repo, "On this device only (local vaults)", "Words").
+pub const ON_THIS_DEVICE: &str = "On this device";
 
 /// An account's own files, which an install from before several accounts
 /// kept in the app's folder: carried over into the account's folder, with
@@ -175,6 +183,22 @@ pub struct Accounts {
     /// how many in a row.
     restoring: Option<Backup>,
     restore_tries: Option<(PathBuf, u32)>,
+    /// The local vault the screens show, when it's one (`local.json`'s
+    /// `shown`); `active` stays the account shown last, as accounts.json
+    /// keeps it for an older version.
+    shown_local: Option<String>,
+}
+
+/// One local vault, as the account menu shows it (piece 7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalSummary {
+    pub id: String,
+    /// What the person called it, or None for "On this device".
+    pub name: Option<String>,
+    /// One of `TONES`: its own, or for one `local.json` doesn't give one,
+    /// the first free.
+    pub tone: String,
+    pub unlocked: bool,
 }
 
 /// A backup opened to restore, as the screens show it before "Restore" or
@@ -298,9 +322,13 @@ impl Accounts {
             locals: Vec::new(),
             restoring: None,
             restore_tries: None,
+            shown_local: None,
         };
         accounts.list = kept.iter().map(|id| accounts.app_for(id)).collect();
         accounts.find_locals();
+        // The local vault the screens showed last, if it's still here.
+        let listed = crate::local::listed::read(dir);
+        accounts.shown_local = listed.shown.filter(|id| accounts.is_local(id));
         // Each one's name and color as kept, a color of its own where it has
         // none (an install from before, a sign-in that finished as the app
         // stopped), and a name only as the person gave it.
@@ -370,6 +398,7 @@ impl Accounts {
             locals: Vec::new(),
             restoring: None,
             restore_tries: None,
+            shown_local: None,
         };
         accounts.list = kept
             .iter()
@@ -450,7 +479,19 @@ impl Accounts {
         match LocalVault::make(&self.local, password, name) {
             Ok(vault) => {
                 let id = vault.id().as_str().to_owned();
+                // Listed with its name and the first color free, and shown.
+                // A local.json that can't be read is left as it is: the
+                // vault is made all the same, as "On this device".
+                let name = named(name).ok().flatten();
+                let tone = self.free_tone();
+                let _ = crate::local::listed::label(
+                    &self.dir,
+                    vault.id(),
+                    name.as_deref(),
+                    Some(&tone),
+                );
                 self.locals.push(vault);
+                self.show_local(Some(id.clone()));
                 Ok(id)
             }
             Err(error) => {
@@ -473,8 +514,146 @@ impl Accounts {
             .position(|v| v.id().as_str() == id)
             .ok_or(LocalError::Missing)?;
         self.locals[at].delete(password)?;
-        self.locals.remove(at);
+        self.let_go_of(at);
         Ok(())
+    }
+
+    /// Deletes a local vault without its master password, for someone who
+    /// has forgotten it, once its name as the screens show it and the word
+    /// "delete" were typed (white space at either end and case don't
+    /// count): the same function deletes its folder (`LocalVault::delete`).
+    pub fn delete_local_forgotten(
+        &mut self,
+        id: &str,
+        name: &str,
+        word: &str,
+    ) -> std::result::Result<(), LocalError> {
+        let at = self
+            .locals
+            .iter()
+            .position(|v| v.id().as_str() == id)
+            .ok_or(LocalError::Missing)?;
+        let shown = self
+            .local_name(id)
+            .unwrap_or_else(|| ON_THIS_DEVICE.to_owned());
+        let same = |typed: &str, wanted: &str| typed.trim().to_lowercase() == wanted.to_lowercase();
+        if !same(name, &shown) || !same(word, "delete") {
+            return Err(LocalError::DeleteNotConfirmed);
+        }
+        self.locals[at].delete_forgotten()?;
+        self.let_go_of(at);
+        Ok(())
+    }
+
+    /// A local vault that was deleted: let go of, and not shown.
+    fn let_go_of(&mut self, at: usize) {
+        let vault = self.locals.remove(at);
+        if self.shown_local.as_deref() == Some(vault.id().as_str()) {
+            self.show_local(None);
+        }
+    }
+
+    /// The local vault the screens show (None: an account, or with none,
+    /// the first local vault), kept in `local.json` for the next start. If
+    /// it can't be written, the next start shows the account shown last.
+    fn show_local(&mut self, id: Option<String>) {
+        let folder = id
+            .as_deref()
+            .and_then(|id| self.local_ref(id))
+            .map(|v| v.id().clone());
+        let _ = crate::local::listed::show(&self.dir, folder.as_ref());
+        self.shown_local = id;
+    }
+
+    /// A local vault, by its id here, to read.
+    pub fn local_ref(&self, id: &str) -> Option<&LocalVault> {
+        self.locals.iter().find(|v| v.id().as_str() == id)
+    }
+
+    /// The local vaults, as the account menu shows them, in `local.json`'s
+    /// order and the ones it doesn't list after, as they were found and
+    /// made: each one's name, and its color, or the first color free for
+    /// one that has none.
+    pub fn local_summaries(&self) -> Vec<LocalSummary> {
+        if self.locals.is_empty() {
+            return Vec::new();
+        }
+        let listed = crate::local::listed::read(&self.dir);
+        let tone_of = |id: &str| {
+            listed
+                .tones
+                .get(id)
+                .filter(|t| TONES.contains(&t.as_str()))
+                .cloned()
+        };
+        let mut taken: Vec<String> = self.labels.values().map(|l| l.tone.clone()).collect();
+        taken.extend(self.locals.iter().filter_map(|v| tone_of(v.id().as_str())));
+        let mut vaults: Vec<&LocalVault> = self.locals.iter().collect();
+        vaults.sort_by_key(|vault| {
+            listed
+                .order
+                .iter()
+                .position(|id| id == vault.id().as_str())
+                .unwrap_or(usize::MAX)
+        });
+        vaults
+            .into_iter()
+            .map(|vault| {
+                let id = vault.id().as_str();
+                let tone = tone_of(id).unwrap_or_else(|| {
+                    let free = TONES
+                        .iter()
+                        .find(|t| !taken.iter().any(|k| k == *t))
+                        .unwrap_or(&TONES[0])
+                        .to_string();
+                    taken.push(free.clone());
+                    free
+                });
+                LocalSummary {
+                    id: id.to_owned(),
+                    name: listed.names.get(id).and_then(|n| named(n).ok().flatten()),
+                    tone,
+                    unlocked: vault.is_unlocked(),
+                }
+            })
+            .collect()
+    }
+
+    /// What a local vault is called on this device, if it was given a name.
+    pub fn local_name(&self, id: &str) -> Option<String> {
+        self.local_summaries()
+            .into_iter()
+            .find(|v| v.id == id)
+            .and_then(|v| v.name)
+    }
+
+    /// Names a local vault here and picks its color, in `local.json`: as
+    /// `set_label` for an account, refused with nothing changed when the
+    /// name is too long or holds a control character, the color isn't one
+    /// of `TONES`, or `local.json` can't be read.
+    pub fn set_local_label(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+        tone: Option<&str>,
+    ) -> std::result::Result<(), LocalError> {
+        let folder = self.local_ref(id).ok_or(LocalError::Missing)?.id().clone();
+        let name = match name {
+            Some(name) => named(name).map_err(|_| LocalError::Name)?,
+            None => None,
+        };
+        if tone.is_some_and(|t| !TONES.contains(&t)) {
+            return Err(LocalError::Name);
+        }
+        // One it lists without a color keeps the one it's shown in.
+        let tone = tone.map(str::to_owned).or_else(|| {
+            self.local_summaries()
+                .into_iter()
+                .find(|v| v.id == id)
+                .map(|v| v.tone)
+        });
+        crate::local::listed::label(&self.dir, &folder, name.as_deref(), tone.as_deref())
+            .map_err(|_| LocalError::ListNotRead)
     }
 
     /// Whether the file at `path` is a whole vault, before its password
@@ -640,12 +819,15 @@ impl Accounts {
             .collect()
     }
 
-    /// The first color no account here has (the first again when all ten
-    /// are taken, which five accounts never do).
+    /// The first color no account or local vault here has (the first again
+    /// when all ten are taken, which five never do).
     fn free_tone(&self) -> String {
+        let vaults: Vec<String> = self.local_summaries().into_iter().map(|v| v.tone).collect();
         TONES
             .iter()
-            .find(|t| !self.labels.values().any(|l| l.tone == **t))
+            .find(|t| {
+                !self.labels.values().any(|l| l.tone == **t) && !vaults.iter().any(|v| v == *t)
+            })
             .unwrap_or(&TONES[0])
             .to_string()
     }
@@ -840,6 +1022,20 @@ impl Accounts {
         self.active.as_deref()
     }
 
+    /// What the screens show: the local vault shown, if one is, else the
+    /// account shown, else the first local vault, if there's one.
+    pub fn shown(&self) -> Option<&str> {
+        self.shown_local
+            .as_deref()
+            .filter(|id| self.is_local(id))
+            .or(self.active.as_deref())
+            .or_else(|| {
+                // The first in the menu.
+                let first = self.local_summaries().into_iter().next()?;
+                self.local_ref(&first.id).map(|v| v.id().as_str())
+            })
+    }
+
     /// The server and email last signed in to or out of.
     pub fn last(&self) -> Option<&Last> {
         self.last.as_ref()
@@ -848,11 +1044,18 @@ impl Accounts {
     /// The screens show this account now (it's kept for the next start).
     /// Nothing of the one they showed changes: it stays unlocked or locked.
     pub fn switch(&mut self, id: &str) -> Result<()> {
+        if self.is_local(id) {
+            self.show_local(Some(id.to_owned()));
+            return Ok(());
+        }
         if !self.list.iter().any(|a| a.id() == id) {
             return Err(Error::SignedOut);
         }
         self.active = Some(id.to_owned());
         self.save();
+        if self.shown_local.is_some() {
+            self.show_local(None);
+        }
         Ok(())
     }
 
@@ -911,8 +1114,12 @@ impl Accounts {
         {
             return Ok(app.id().to_owned());
         }
-        if self.list.len() >= MOST {
-            return Err(Error::TooManyAccounts);
+        if self.list.len() + self.locals.len() >= MOST {
+            return Err(if self.locals.is_empty() {
+                Error::TooManyAccounts
+            } else {
+                Error::TooManyAccountsAndVaults
+            });
         }
         Ok(String::new())
     }
@@ -1219,6 +1426,9 @@ impl Accounts {
         }
         self.active = Some(id);
         self.save();
+        if self.shown_local.is_some() {
+            self.show_local(None);
+        }
         Ok(())
     }
 
@@ -1935,6 +2145,174 @@ mod tests {
 
         let beside = Accounts::open_beside(&dir, Arc::new(MemorySecretStore::default()));
         assert!(beside.locals().is_empty());
+        drop(accounts);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The account menu with local vaults in it (DESIGN.md in the meta repo,
+    /// "The screens (piece 7)"): each vault listed in local.json with its
+    /// name and color, in its order, after the accounts; the one shown kept
+    /// for the next start, and an account shown again once it's switched to
+    /// or signed in to; a folder local.json doesn't list shown too, never
+    /// deleted; a local.json that can't be read never written over; up to
+    /// five accounts and vaults in all, a sixth account refused with words
+    /// that count vaults; and a vault deleted without its master password
+    /// only once its name and "delete" are typed.
+    #[test]
+    fn local_vaults_are_listed_named_shown_and_counted_with_the_accounts() {
+        let dir = new_dir();
+        let w = keep(&dir, work());
+        let mut accounts = open(&dir);
+        let password = "Zr4#p\u{e9}Lq8-vWm2!xKt9s\u{f1}b".as_bytes();
+        assert_eq!(accounts.shown(), Some(w.as_str()));
+        // Made: named, given the first color no account has, and shown.
+        let home = accounts.make_local(password, "  Home  ").unwrap();
+        assert_eq!(accounts.shown(), Some(home.as_str()));
+        assert_eq!(accounts.active(), Some(w.as_str()), "accounts.json's");
+        let listed = accounts.local_summaries();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name.as_deref(), Some("Home"));
+        assert_eq!(listed[0].tone, "emerald", "the work account is sapphire");
+        assert!(listed[0].unlocked);
+        // One without a name is "On this device", and its color its own.
+        let unnamed = accounts.make_local(password, "").unwrap();
+        assert_eq!(accounts.local_summaries()[1].name, None);
+        assert_eq!(accounts.local_summaries()[1].tone, "amethyst");
+        accounts
+            .set_local_label(&unnamed, Some("Travel"), Some("ruby"))
+            .unwrap();
+        assert_eq!(
+            accounts.set_local_label(&unnamed, Some(&"x".repeat(41)), None),
+            Err(LocalError::Name)
+        );
+        assert_eq!(
+            accounts.set_local_label(&unnamed, None, Some("plaid")),
+            Err(LocalError::Name)
+        );
+        assert_eq!(accounts.local_name(&unnamed).as_deref(), Some("Travel"));
+        // Switching: to the account, then a vault, kept for the next start.
+        accounts.switch(&w).unwrap();
+        assert_eq!(accounts.shown(), Some(w.as_str()));
+        accounts.switch(&unnamed).unwrap();
+        drop(accounts);
+        let accounts = open(&dir);
+        assert_eq!(accounts.shown(), Some(unnamed.as_str()));
+        let order: Vec<String> = accounts
+            .local_summaries()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(order, [home.clone(), unnamed.clone()]);
+        assert_eq!(accounts.local_summaries()[1].tone, "ruby");
+
+        // A folder local.json doesn't list: shown after the listed ones, as
+        // "On this device", in the first color free; never deleted.
+        let found = "0123456789abcdef0123456789abcdef";
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/local-vault-v1.json")).unwrap();
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let file = STANDARD
+            .decode(vectors["vault"]["file"].as_str().unwrap())
+            .unwrap();
+        fs::create_dir_all(dir.join("local").join(found)).unwrap();
+        fs::write(dir.join("local").join(found).join("vault"), file).unwrap();
+        drop(accounts);
+        let mut accounts = open(&dir);
+        let listed = accounts.local_summaries();
+        assert_eq!(listed[2].id, found);
+        assert_eq!(
+            (listed[2].name.clone(), listed[2].tone.as_str()),
+            (None, "amethyst")
+        );
+        assert!(dir.join("local").join(found).join("vault").exists());
+
+        // A local.json that can't be read is left as it is: names aren't
+        // changed, and it's never written over.
+        let kept = fs::read(dir.join("local.json")).unwrap();
+        fs::write(dir.join("local.json"), "not json").unwrap();
+        assert_eq!(
+            accounts.set_local_label(&home, Some("Changed"), None),
+            Err(LocalError::ListNotRead)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("local.json")).unwrap(),
+            "not json"
+        );
+        fs::write(dir.join("local.json"), &kept).unwrap();
+
+        // Five in all: one account and three vaults are four; one more
+        // vault, and a sixth of either is refused, with words that count both.
+        let fifth = accounts.make_local(password, "Fifth").unwrap();
+        assert_eq!(
+            accounts.make_local(password, "Sixth"),
+            Err(LocalError::TooMany)
+        );
+        assert_eq!(
+            accounts.route(work().server, "someone@else.example.test"),
+            Err(Error::TooManyAccountsAndVaults)
+        );
+        assert!(Error::TooManyAccountsAndVaults
+            .to_string()
+            .contains("accounts and vaults"));
+        assert_eq!(accounts.route(work().server, work().email).unwrap(), w);
+
+        // Deleting without the master password: only with its name, as the
+        // menu shows it, and the word "delete".
+        for (name, word) in [("Fifth", "remove"), ("Fift", "delete"), ("", "")] {
+            assert_eq!(
+                accounts.delete_local_forgotten(&fifth, name, word),
+                Err(LocalError::DeleteNotConfirmed),
+                "{name} {word}"
+            );
+        }
+        assert!(dir.join("local").join(&fifth).join("vault").exists());
+        assert_eq!(accounts.shown(), Some(fifth.as_str()), "made, it's shown");
+        accounts
+            .delete_local_forgotten(&fifth, " fifth ", "Delete")
+            .unwrap();
+        assert!(!dir.join("local").join(&fifth).exists());
+        assert!(!accounts.is_local(&fifth));
+        assert_eq!(
+            accounts.shown(),
+            Some(w.as_str()),
+            "deleted, the account shows"
+        );
+        // One with no name: its name is "On this device".
+        accounts
+            .delete_local_forgotten(found, "On this device", "delete")
+            .unwrap();
+        assert!(!dir.join("local").join(found).exists());
+        // The one shown, deleted: the account shows, and local.json says so.
+        accounts.switch(&unnamed).unwrap();
+        assert_eq!(accounts.shown(), Some(unnamed.as_str()));
+        accounts.delete_local(&unnamed, password).unwrap();
+        assert_eq!(accounts.shown(), Some(w.as_str()));
+        let local: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("local.json")).unwrap()).unwrap();
+        assert!(local.get("shown").is_none(), "{local}");
+        assert_eq!(local["vaults"].as_array().unwrap().len(), 1, "{local}");
+
+        // A vault shown, then a sign-in that finishes: the account signed in
+        // to shows, and local.json no longer says the vault is.
+        accounts.switch(&home).unwrap();
+        let adding_id = accounts.app("").unwrap().id().to_owned();
+        let store = Store::new(dir.join("accounts").join(&adding_id));
+        store
+            .save_settings(&settings(personal(), "the-install"))
+            .unwrap();
+        store.save_sync(&personal().sync).unwrap();
+        accounts.adding = Some(accounts.app_for(&adding_id));
+        accounts
+            .adding
+            .as_mut()
+            .unwrap()
+            .unlock(personal().password)
+            .unwrap();
+        accounts.promote("").unwrap();
+        assert_eq!(accounts.shown(), Some(adding_id.as_str()));
+        let local: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("local.json")).unwrap()).unwrap();
+        assert!(local.get("shown").is_none(), "{local}");
         drop(accounts);
         let _ = fs::remove_dir_all(&dir);
     }

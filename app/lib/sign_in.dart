@@ -84,17 +84,28 @@ class SignInScreen extends StatefulWidget {
     required this.onSignedIn,
     this.onCancel,
     this.adding = false,
+    this.creating = false,
+    this.backLabel,
   });
 
   final String? server;
   final String? email;
   final VoidCallback onSignedIn;
 
-  /// Back to the vault kept on this device, when there is one.
+  /// Back to the vault kept on this device, when there is one, or to the
+  /// first screen ([backLabel]).
   final VoidCallback? onCancel;
 
   /// Adding another account beside the ones signed in (accounts.dart).
   final bool adding;
+
+  /// Opens on the form for making an account: "Create account" was picked
+  /// on the first screen (local_vault.dart).
+  final bool creating;
+
+  /// What [onCancel] says, where it isn't "Cancel" (adding) or "Back to my
+  /// vault": "Back", to the first screen.
+  final String? backLabel;
 
   @override
   State<SignInScreen> createState() => _SignInScreenState();
@@ -311,7 +322,7 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 
   /// Making an account instead (docs/core.md, "Making an account").
-  bool creating = false;
+  late bool creating = widget.creating;
   final name = TextEditingController();
   final confirm = TextEditingController();
   final hint = TextEditingController();
@@ -811,7 +822,7 @@ class _SignInScreenState extends State<SignInScreen> {
         ],
         if (widget.onCancel != null)
           _quiet(
-            widget.adding ? 'Cancel' : 'Back to my vault',
+            widget.backLabel ?? (widget.adding ? 'Cancel' : 'Back to my vault'),
             working ? null : widget.onCancel,
           ),
       ],
@@ -983,6 +994,9 @@ class _SignInScreenState extends State<SignInScreen> {
           selfHosted ? 'Use PassBundle\'s server' : 'Self-hosted?',
           working ? null : switchServer,
         ),
+      // Back to the first screen, which "Create account" was picked on.
+      if (widget.backLabel case final back? when widget.onCancel != null)
+        _quiet(back, working ? null : widget.onCancel),
     ],
   );
 

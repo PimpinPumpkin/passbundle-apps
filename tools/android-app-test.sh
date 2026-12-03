@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The app's tests on an Android phone or emulator (docs/phones.md, "Order and
 # tests"): builds the core for the device adb sees, makes the test's fixtures
-# (tools/phone-test-fixtures.sh), and runs app/integration_test on it. Needs what android-core.sh
+# (tools/phone-test-fixtures.sh), and runs app/integration_test on it: the
+# phone tests, then a vault that stays on the phone (counting what apps send
+# off the phone meanwhile, where it has su). Needs what android-core.sh
 # needs, plus Flutter and openssl. ANDROID_SERIAL picks the device.
 #
 # With PB_TEST_SERVER set to a test server on this computer
@@ -45,3 +47,51 @@ cd app
 # Each test's own output: a summary alone says nothing about one that didn't
 # finish.
 flutter test integration_test/phone_test.dart -d "$serial" --reporter expanded ${defines[@]+"${defines[@]}"}
+
+# A vault that stays on the phone, made and used with nothing sent. What
+# counts is the kernel's own count of every packet an app's uid sends off the
+# phone (iptables, through su: an emulator, or a phone with a userdebug
+# build), none while the test runs. Packets to loopback aren't counted:
+# that's how flutter test talks to the app (its VM service, through adb),
+# which Android's own count for the app (TrafficStats) takes in with the
+# rest, so that count changes whatever the app does. A name lookup counts
+# too: Android's resolver sends it as the app's uid. su rather than adb root,
+# which restarts adb under flutter test (on Android 10's emulator, flutter
+# test then never reached the app). Where there's no su, it says so, and the
+# test still runs.
+a() { adb -s "$serial" "$@"; }
+counting=
+if a shell su 0 id 2> /dev/null | grep -q "uid=0"; then
+  for tables in iptables ip6tables; do
+    a shell su 0 "$tables" -N pb_sent
+    a shell su 0 "$tables" -I OUTPUT -m owner --uid-owner 10000-99999 '!' -o lo -j pb_sent
+    # Where the kernel can log them, each one, for what went where.
+    a shell su 0 "$tables" -A pb_sent -j LOG --log-prefix pb-sent: > /dev/null 2>&1 || true
+  done
+  counting=1
+else
+  echo "There's no su on this phone: what the vault test sends isn't counted." >&2
+fi
+vault=0
+flutter test integration_test/local_vault_test.dart -d "$serial" --reporter expanded || vault=$?
+if [ -n "$counting" ]; then
+  read -r packets bytes < <( (a shell su 0 iptables -L OUTPUT -v -x -n; a shell su 0 ip6tables -L OUTPUT -v -x -n) \
+    | awk '$3 == "pb_sent" { packets += $1; bytes += $2 } END { print packets + 0, bytes + 0 }')
+  if [ "$packets" = 0 ]; then
+    echo "Nothing left the phone from an app while the vault test ran (iptables: 0 packets, loopback aside)."
+  else
+    echo "Apps sent $packets packets ($bytes bytes) off the phone while the vault test ran:" >&2
+    (a shell su 0 dmesg 2> /dev/null | grep "pb-sent:" | tail -20 >&2) || true
+    vault=1
+  fi
+  for tables in iptables ip6tables; do
+    a shell su 0 "$tables" -D OUTPUT -m owner --uid-owner 10000-99999 '!' -o lo -j pb_sent || true
+    a shell su 0 "$tables" -F pb_sent || true
+    a shell su 0 "$tables" -X pb_sent || true
+  done
+fi
+# Then beside accounts in the account menu, five in all. Its sample accounts
+# sync as they open, so it isn't counted.
+menu=0
+flutter test integration_test/local_vault_menu_test.dart -d "$serial" --reporter expanded || menu=$?
+[ "$vault" = 0 ] && [ "$menu" = 0 ]

@@ -125,7 +125,7 @@ fn said(value: &str) -> Option<Said> {
 pub fn local_vaults() -> LocalVaults {
     #[cfg(feature = "test-hooks")]
     if let Some(given) = test_hooks::given() {
-        return given.local_vaults();
+        return given;
     }
     here()
 }
@@ -208,25 +208,52 @@ pub fn hand_on(server_url: &str, org_key_fingerprint: &str, local_vaults: &str) 
 /// None.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_hooks {
+    #[cfg(all(feature = "test-hooks", not(test)))]
+    use super::LocalVaults;
     use super::Policy;
 
+    /// What a test stands in with: the places' values, or a phone whose own
+    /// code hasn't handed them on yet, for the screens' words on a
+    /// computer (piece 7).
     #[cfg(feature = "test-hooks")]
-    static GIVEN: std::sync::Mutex<Option<Policy>> = std::sync::Mutex::new(None);
+    #[derive(Clone)]
+    // The core's unit tests read their own (`here`), never this.
+    #[cfg_attr(test, allow(dead_code))]
+    enum Given {
+        Policy(Policy),
+        NotRead,
+    }
+
+    #[cfg(feature = "test-hooks")]
+    static GIVEN: std::sync::Mutex<Option<Given>> = std::sync::Mutex::new(None);
 
     /// Read in place of the places until it's given None.
     #[cfg(feature = "test-hooks")]
     pub fn give(policy: Option<Policy>) {
         *GIVEN
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy.map(Given::Policy);
+    }
+
+    /// As a phone before its own code handed the values on (`NotRead`),
+    /// until it's given something else.
+    #[cfg(feature = "test-hooks")]
+    pub fn give_not_read() {
+        *GIVEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Given::NotRead);
     }
 
     #[cfg(all(feature = "test-hooks", not(test)))]
-    pub(super) fn given() -> Option<Policy> {
-        GIVEN
+    pub(super) fn given() -> Option<LocalVaults> {
+        let given = GIVEN
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .clone()?;
+        Some(match given {
+            Given::Policy(policy) => policy.local_vaults(),
+            Given::NotRead => LocalVaults::NotRead,
+        })
     }
 
     #[cfg(test)]

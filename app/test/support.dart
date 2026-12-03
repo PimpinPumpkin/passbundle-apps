@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:passbundle/core.dart';
 import 'package:passbundle/icons.dart';
+import 'package:passbundle/local_vault.dart';
 import 'package:passbundle/vault.dart';
 
 /// The sample vault's master password (the core's test vectors).
@@ -25,10 +26,14 @@ Future<void> loadFonts() async {
   )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
 }
 
-/// The core on a new, empty folder: signed out.
-String openEmpty({bool lockOnSleep = false}) {
+/// The core on a new, empty folder: signed out. The app opens on the
+/// sign-in screen, as on a device past its first start (local_vault.dart,
+/// `isFirstStart`), which these tests are about; with [firstStart], on the
+/// first screen, as the first time it opens.
+String openEmpty({bool lockOnSleep = false, bool firstStart = false}) {
   final dir = Directory.systemTemp.createTempSync('pb-app-test-').path;
   Core().openAt(dir);
+  debugFirstStart = firstStart ? null : false;
   machineDoesntLock(lockOnSleep);
   return dir;
 }

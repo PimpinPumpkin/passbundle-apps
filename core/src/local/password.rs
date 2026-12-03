@@ -113,6 +113,12 @@ impl NewMasterPassword {
     pub(super) fn password(&self) -> &MasterPassword {
         &self.0
     }
+
+    /// Whether `again` is the same password, typed a second time: the same
+    /// in NFC, so "é" typed either way is the same.
+    pub fn is_typed_again(&self, again: &[u8]) -> bool {
+        take(again).is_ok_and(|again| again.nfc == self.0.nfc)
+    }
 }
 
 impl fmt::Debug for MasterPassword {
