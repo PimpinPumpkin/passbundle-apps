@@ -77,6 +77,26 @@ typedef _TwoBytesNative = Pointer<Utf8> Function(
   Pointer<Uint8>,
   UintPtr,
 );
+typedef _StrTwoBytesNative = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  UintPtr,
+  Pointer<Uint8>,
+  UintPtr,
+);
+typedef _StrTwoBytes = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+);
+typedef _Str2FlagNative = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Bool,
+);
+typedef _Str2Flag = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, bool);
 typedef _TwoBytes = Pointer<Utf8> Function(
   Pointer<Uint8>,
   int,
@@ -253,6 +273,28 @@ class Core {
   late final _localBackupStatus = _lib.lookupFunction<_Str1, _Str1>(
     'pb_local_backup_status',
   );
+  late final _localBackup = _lib.lookupFunction<_Str2FlagNative, _Str2Flag>(
+    'pb_local_backup',
+  );
+  late final _localBackupHandedOn = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_backup_handed_on',
+  );
+  late final _localBackupNotNow = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_backup_not_now',
+  );
+  late final _localRestoreCheck = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_restore_check',
+  );
+  late final _localRestoreOpen = _lib
+      .lookupFunction<_StrBytesNative, _StrBytes>('pb_local_restore_open');
+  late final _localRestore = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_restore',
+  );
+  late final _localRestoreCancel = _lib.lookupFunction<_Str0, _Str0>(
+    'pb_local_restore_cancel',
+  );
+  late final _localNewPassword = _lib
+      .lookupFunction<_StrTwoBytesNative, _StrTwoBytes>('pb_local_new_password');
   late final _testManaged = _lib.lookupFunction<_Str1, _Str1>(
     'pb_test_managed',
   );
@@ -783,10 +825,106 @@ class Core {
   );
 
   /// When the local vault [id] was last backed up on this device
-  /// (`lastBackup`, milliseconds since 1970, or null).
+  /// (`lastBackup`, milliseconds since 1970, or null), and whether the
+  /// reminder to make one is due (`remind`, only while it's open).
   Map<String, dynamic> localBackupStatus(String id) =>
       _with([id], (p) => _answer(_localBackupStatus(p[0])))
           as Map<String, dynamic>;
+
+  // A local vault's backups (DESIGN.md in the meta repo, "The screens
+  // (piece 7)", "The second half"; local_vault.dart). Saving one asks for no
+  // master password; restoring one takes the backup's, as bytes.
+
+  /// Saves a backup of the open local vault [id] at [path]: its own file,
+  /// written new, flushed, read back, and opened before it answers `{ok,
+  /// recorded, attachmentsLeftOut}`, or the core's words (never over a file
+  /// that's there). With [handOn], [path] is in the app's own folder for a
+  /// phone's picker ([handOnFile]), and it's the last backup only once
+  /// [localBackupHandedOn] says the picker kept it.
+  static Future<Answer> localBackup(
+    String id,
+    String path, {
+    bool handOn = false,
+  }) => _background(
+    (c, _) => c._with([
+      id,
+      path,
+    ], (p) => c._answer(c._localBackup(p[0], p[1], handOn))),
+  );
+
+  /// A phone's picker kept the backup [localBackup] wrote to hand on: it's
+  /// the last backup of the local vault [id] from now. `{ok, recorded}`.
+  Answer localBackupHandedOn(String id) => Answer(
+    _with([id], (p) => _answer(_localBackupHandedOn(p[0])))
+        as Map<String, dynamic>,
+  );
+
+  /// "Not now" to the local vault [id]'s backup reminder: it waits a week.
+  Answer localBackupNotNow(String id) => Answer(
+    _with([id], (p) => _answer(_localBackupNotNow(p[0])))
+        as Map<String, dynamic>,
+  );
+
+  /// Whether the file at [path] is a whole vault, before its master
+  /// password is asked for: ok, or the core's words for why not.
+  static Future<Answer> localRestoreCheck(String path) => _background(
+    (c, _) =>
+        c._with([path], (p) => c._answer(c._localRestoreCheck(p[0]))),
+  );
+
+  /// Opens the backup at [path] with its master password, as bytes, and
+  /// holds it to restore: `{ok, name, items, attachments, missing,
+  /// neverSeen, warning, here}` (`here`: the vault on this device that's a
+  /// copy of it, `{id, items, savesApart, mayReplace, why}`), or the core's
+  /// words with `tries`.
+  static Future<Answer> localRestoreOpen(String path, String password) =>
+      _background(
+        (c, _) => c._with(
+          [path],
+          (p) => c._withBytes(
+            [password],
+            (b) => c._answer(c._localRestoreOpen(p[0], b[0].$1, b[0].$2)),
+          ),
+        ),
+      );
+
+  /// Restores the backup [localRestoreOpen] holds: [replace] empty for a
+  /// vault of its own, or the id of the vault here it replaces. `{ok, id}`:
+  /// it's open, and the one the screens show ([account]); or the core's
+  /// words, and the backup is still held.
+  static Future<Answer> localRestore(String replace) async {
+    final answer = await _background(
+      (c, _) => c._with([replace], (p) => c._answer(c._localRestore(p[0]))),
+    );
+    if (answer.ok && answer.body['id'] is String) {
+      account = answer.body['id'] as String;
+      locals.add(account);
+    }
+    return answer;
+  }
+
+  /// Lets go of the backup held to restore, wiping its keys and items.
+  void localRestoreCancel() => _answer(_localRestoreCancel());
+
+  /// A new master password for the local vault [id]: [current] typed again
+  /// (never a PIN or biometrics), then [password], which the core checks as
+  /// it checks a new vault's. Both as bytes. `{ok, oldCopies}` (earlier
+  /// copies here that still open with the old one), or the core's words.
+  static Future<Answer> localNewPassword(
+    String id,
+    String current,
+    String password,
+  ) => _background(
+    (c, _) => c._with(
+      [id],
+      (p) => c._withBytes(
+        [current, password],
+        (b) => c._answer(
+          c._localNewPassword(p[0], b[0].$1, b[0].$2, b[1].$1, b[1].$2),
+        ),
+      ),
+    ),
+  );
 
   /// For tests (the core's test hooks): the managed values read in place
   /// of this computer's (`{ServerUrl, OrgKeyFingerprint, LocalVaults}`, or

@@ -3,7 +3,11 @@
 // the first screen, then making a vault (each password problem said, "Suggest
 // one", the tick box holding the save back), then using it (locking,
 // unlocking with a wrong and a right password, an item made, edited,
-// archived, trashed, and restored), then deleting it both ways.
+// archived, trashed, and restored), then deleting it both ways. Then, in a
+// test of its own, saving a backup and restoring it: as a vault of its own
+// once the vault is gone, then in place of it. A computer's save dialog and a
+// phone's picker are stood in for (a test-only path, and a picker that keeps
+// a copy where the test says); everything else is the app's own.
 //
 // On Android's emulator, tools/android-app-test.sh counts every packet an
 // app sends off the phone while it runs (iptables, as root), loopback aside,
@@ -369,6 +373,150 @@ void main() {
         expect(Core().testNetwork(false), isEmpty);
       }
       dir.deleteSync(recursive: true);
+    },
+  );
+
+  testWidgets(
+    'saving a backup, and restoring it as a vault of its own and in place of the vault here, send nothing',
+    (tester) async {
+      if (!tester.testTextInput.isRegistered) {
+        tester.testTextInput.register();
+        addTearDown(tester.testTextInput.unregister);
+      }
+      var recording = false;
+      try {
+        Core().testNetwork(true);
+        recording = true;
+      } on ArgumentError {
+        recording = false;
+      }
+      final dir = Directory.systemTemp.createTempSync('pb-local-backup-');
+      final backups = Directory.systemTemp.createTempSync('pb-backups-');
+      final backup = '${backups.path}/Home.pbvault';
+      addTearDown(() {
+        debugBackupPath = null;
+        debugHandOn = null;
+        debugPickBackup = null;
+      });
+      // The pickers, stood in for: a computer's save dialog answers this
+      // path; a phone's picker keeps a copy of what it's handed there; and
+      // restoring picks it.
+      debugBackupPath = backup;
+      debugHandOn = (path) async {
+        File(path).copySync(backup);
+        return true;
+      };
+      debugPickBackup = () async => {'path': backup, 'name': 'Home.pbvault'};
+
+      // A vault with two items, made through the core, as the first test
+      // makes one through the screens.
+      Core().openAt(dir.path);
+      final made = await Core.localMake('Home', composed);
+      expect(made.ok, isTrue, reason: made.error);
+      final id = made.body['id'] as String;
+      expect(
+        Core().setPreferences({'lockAfterMinutes': 15, 'lockOnSleep': false}).ok,
+        isTrue,
+      );
+      for (final name in ['Mail', 'Bank']) {
+        final saved = await Core.save(null, {
+          'name': name,
+          'username': 'ana@example.test',
+          'collectionIds': <String>[],
+        });
+        expect(saved.ok, isTrue, reason: saved.error);
+      }
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      final size = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final wide = size.width >= wideWidth;
+
+      // Saved: from the menu on a computer, from Settings on a phone.
+      if (wide) {
+        await tapWhenStill(
+          tester,
+          find.descendant(
+            of: find.byType(Sidebar),
+            matching: find.text('Save a backup'),
+          ),
+        );
+        await pumpUntil(tester, find.text('Saved a backup to Home.pbvault.'));
+      } else {
+        await tapWhenStill(tester, find.text('Settings'));
+        await tapWhenStill(tester, find.byKey(const ValueKey('settings-backup')));
+        await pumpUntil(
+          tester,
+          find.text(
+            'Saved the backup. Open it from where you saved it to check it.',
+          ),
+        );
+      }
+      expect(
+        File(backup).readAsBytesSync(),
+        File('${dir.path}/local/$id/vault').readAsBytesSync(),
+      );
+      expect(Core().localBackupStatus(id)['lastBackup'], isNotNull);
+
+      // The vault gone, the backup restored from the first screen: a vault
+      // of its own, with the warning for a file this device has never seen,
+      // its master password typed decomposed (it was made composed).
+      expect((await Core.localDelete(id, composed)).ok, isTrue);
+      await pumpUntil(tester, find.text('Use PassBundle without an account'));
+      Future<void> openBackup(String password) async {
+        await tapWhenStill(tester, find.byKey(const ValueKey('restore-choose')));
+        await pumpUntil(tester, find.byKey(const ValueKey('restore-password')));
+        await tester.enterText(
+          find.byKey(const ValueKey('restore-password')),
+          password,
+        );
+        await tapWhenStill(tester, find.byKey(const ValueKey('restore-open')));
+        await pumpUntil(tester, find.byKey(const ValueKey('restore-name')));
+      }
+
+      await tapWhenStill(tester, find.byKey(const ValueKey('first-restore')));
+      await openBackup(decomposed);
+      expect(
+        find.text(
+          'Only open a vault you made. PassBundle will offer its logins on the sites they name.',
+        ),
+        findsOneWidget,
+      );
+      await tapWhenStill(tester, find.byKey(const ValueKey('restore-own')));
+      await pumpUntil(tester, find.byType(VaultScreen));
+      expect(
+        Core().setPreferences({'lockAfterMinutes': 15, 'lockOnSleep': false}).ok,
+        isTrue,
+      );
+      final restored = Core.account;
+      expect(restored, isNot(id));
+      expect(Core().list('').map((i) => i['name']).toSet(), {'Mail', 'Bank'});
+
+      // Changed since, then the same backup in place of it, from Settings.
+      final since = await Core.save(null, {
+        'name': 'Since',
+        'collectionIds': <String>[],
+      });
+      expect(since.ok, isTrue, reason: since.error);
+      if (wide) {
+        await tapWhenStill(tester, find.byTooltip('Settings'));
+      } else {
+        await tapWhenStill(tester, find.text('Settings'));
+      }
+      await tapWhenStill(tester, find.byKey(const ValueKey('settings-restore')));
+      await openBackup(composed);
+      expect(find.text('This vault is on this device already.'), findsOneWidget);
+      await tapWhenStill(tester, find.byKey(const ValueKey('restore-replace')));
+      await pumpUntil(tester, find.byType(VaultScreen));
+      expect(Core.account, restored);
+      expect(Core().list('').map((i) => i['name']).toSet(), {'Mail', 'Bank'});
+
+      // Nothing was sent.
+      if (recording) {
+        expect(Core().testNetwork(false), isEmpty);
+      }
+      Core().lock(restored);
+      dir.deleteSync(recursive: true);
+      backups.deleteSync(recursive: true);
     },
   );
 }

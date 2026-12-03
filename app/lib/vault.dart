@@ -16,8 +16,12 @@
 // A vault that stays on this device (local_vault.dart; DESIGN.md in the meta
 // repo, "The screens (piece 7)") shows here too, without what it doesn't
 // have: no sync, Send, websites' icons, version history, attachments,
-// import, sign-in requests, or "All accounts" yet; and where local vaults
-// aren't allowed now, read-only, with nothing offered that would change it.
+// import, or sign-in requests; and where local vaults aren't allowed now,
+// read-only, with nothing offered that would change it. Its own: the
+// reminder to save a backup over its items, and "Save a backup" in a
+// computer's menu. "All accounts" lists every unlocked account's and local
+// vault's items, each opening in its own, and a new item from there asks
+// which account or vault it goes in.
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -218,10 +222,14 @@ class VaultScreenState extends State<VaultScreen> {
   /// accounts"): what the search finds there while it's shown, else all.
   List<Map<String, dynamic>> everyAccount = [];
 
-  /// More than one account is signed in here: "All accounts", on an
-  /// account's vault (a local vault's items join it with the second half of
-  /// piece 7).
-  bool get several => !widget.local && (widget.menu?.severalAccounts ?? false);
+  /// More than one account or vault is here: "All accounts", with every
+  /// unlocked one's items (a local vault's too, from the second half of
+  /// piece 7), on an account's screens and a local vault's.
+  bool get several => widget.menu?.several ?? false;
+
+  /// A local vault's: when it was last backed up, and whether the reminder
+  /// to save one is due (`pb_local_backup_status`), read with its items.
+  Map<String, dynamic> backupStatus = const {};
 
   /// Nothing that would change what's in it is offered: a local vault
   /// where local vaults aren't allowed now (piece 6).
@@ -522,6 +530,11 @@ class VaultScreenState extends State<VaultScreen> {
       // An organization's admins see an account's own counts; a local
       // vault has no organization.
       seenBy = widget.local ? const [] : widget.core.ownHealthSeenBy();
+      // The backup reminder, in the vault and nowhere else: due once it
+      // has five items, then when it changed and the last backup is old.
+      backupStatus = widget.local
+          ? widget.core.localBackupStatus(Core.account)
+          : const {};
       if (selected != null && widget.core.item(selected!) == null) {
         selected = null;
       }
@@ -1047,14 +1060,19 @@ class VaultScreenState extends State<VaultScreen> {
     }
   }
 
-  /// New item: from "All accounts", which account it goes in, with more
-  /// than one unlocked (the chosen account's vault opens to make it there);
+  /// New item: from "All accounts", which account or local vault it goes
+  /// in, with more than one unlocked (the chosen one's vault opens to make
+  /// it there; a read-only local vault isn't offered);
   /// anywhere else it's the account shown's, which the menu names. Then the
   /// picker (the main kinds, then templates), then its editor; or, where a
   /// new item has nowhere to go ([nowhereToAdd]), only the words.
   Future<void> newItem({bool ask = true}) async {
     if (ask && widget.menu != null && filter == Filter.everyAccount) {
-      final account = await chooseAccount(context, widget.menu!);
+      final account = await chooseAccount(
+        context,
+        widget.menu!,
+        withLocal: true,
+      );
       if (account == null || !mounted) return;
       if (account != Core.account && widget.onOpenIn != null) {
         widget.onOpenIn!(
@@ -1285,6 +1303,7 @@ class VaultScreenState extends State<VaultScreen> {
       onSignOut: menu?.onSignOut,
       local: widget.local,
       readOnlyWords: widget.readOnlyWords,
+      onRestore: menu?.onRestore,
     );
   }
 
@@ -1560,6 +1579,7 @@ class VaultScreenState extends State<VaultScreen> {
   Widget? get banners {
     final showing = [
       ?readOnlyBanner,
+      ?backupBanner,
       ?signedOutBanner,
       ?offlineBanner,
       ?reminderBanner,
@@ -1576,6 +1596,22 @@ class VaultScreenState extends State<VaultScreen> {
     final words? => ReadOnlyBanner(words: words),
     null => null,
   };
+
+  /// A local vault's reminder to save a backup, where the core says it's
+  /// due: "Save a backup" and "Not now".
+  Widget? get backupBanner => widget.local && backupStatus['remind'] == true
+      ? BackupReminder(
+          lastBackup: backupStatus['lastBackup'],
+          onSave: saveTheBackup,
+          onNotNow: () {
+            final answer = widget.core.localBackupNotNow(Core.account);
+            if (!answer.ok) {
+              showMessage(context, answer.error ?? 'Couldn\'t do that.');
+            }
+            reload();
+          },
+        )
+      : null;
 
   Widget? get signedOutBanner => signedOut
       ? MaterialBanner(
@@ -1653,6 +1689,7 @@ class VaultScreenState extends State<VaultScreen> {
                   onImport: widget.local ? null : importFile,
                   onExport: exportFile,
                   onSheet: widget.local ? saveTheSheet : null,
+                  onBackup: widget.local ? saveTheBackup : null,
                   archived: archivedCount,
                   trashed: trashedCount,
                   onChoose: choose,
@@ -1764,6 +1801,7 @@ class VaultScreenState extends State<VaultScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               ?readOnlyBanner,
+              ?backupBanner,
               ?signedOutBanner,
               ?offlineBanner,
               ?reminderBanner,
@@ -1848,6 +1886,16 @@ class VaultScreenState extends State<VaultScreen> {
     final said = await saveSheet();
     if (!mounted || said == null) return;
     showMessage(context, said);
+  }
+
+  /// A backup of this local vault (local_vault.dart), from its menu and
+  /// the reminder: with no master password; the reminder goes once it's
+  /// saved.
+  Future<void> saveTheBackup() async {
+    final said = await saveBackup(Core.account, widget.email);
+    if (!mounted) return;
+    reload();
+    if (said != null) showMessage(context, said, seconds: 6);
   }
 
   void clearSearch() {
@@ -2821,6 +2869,7 @@ class Sidebar extends StatelessWidget {
     this.local = false,
     this.readOnlyWords,
     this.onSheet,
+    this.onBackup,
     this.everyAccount = 0,
     required this.filter,
     required this.filterId,
@@ -2863,6 +2912,9 @@ class Sidebar extends StatelessWidget {
 
   /// The sheet (local_vault.dart), among a local vault's tools.
   final VoidCallback? onSheet;
+
+  /// Saving a backup (local_vault.dart), among a local vault's tools.
+  final VoidCallback? onBackup;
 
   /// How many items every unlocked account has, for "All accounts".
   final int everyAccount;
@@ -3063,8 +3115,14 @@ class Sidebar extends StatelessWidget {
           on: false,
           tap: open,
         ),
-      // A local vault's: the sheet to fill in by hand. The second half of
-      // piece 7 puts saving a backup here too.
+      // A local vault's: a backup, and the sheet to fill in by hand.
+      if (onBackup case final save?)
+        entry(
+          tile: outline(Glyphs.download),
+          label: 'Save a backup',
+          on: false,
+          tap: save,
+        ),
       if (onSheet case final open?)
         entry(
           tile: outline(Glyphs.download),
@@ -3280,6 +3338,7 @@ class Sidebar extends StatelessWidget {
                   onSignOut: menu?.onSignOut,
                   local: local,
                   readOnlyWords: readOnlyWords,
+                  onRestore: menu?.onRestore,
                 ),
                 const Spacer(),
                 TextButton.icon(

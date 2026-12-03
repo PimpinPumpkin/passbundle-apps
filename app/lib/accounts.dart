@@ -108,6 +108,7 @@ class AccountsMenu {
     required this.onSignOut,
     this.onNewVault,
     this.newVaultWords,
+    this.onRestore,
   });
 
   /// From what the core answers (`Core.accounts`).
@@ -118,6 +119,7 @@ class AccountsMenu {
     required VoidCallback onSignOut,
     VoidCallback? onNewVault,
     String? newVaultWords,
+    VoidCallback? onRestore,
   }) => AccountsMenu(
     accounts: [
       for (final a in (json['accounts'] as List? ?? const []))
@@ -130,6 +132,7 @@ class AccountsMenu {
     onSignOut: onSignOut,
     onNewVault: onNewVault,
     newVaultWords: newVaultWords,
+    onRestore: onRestore,
   );
 
   final List<AccountEntry> accounts;
@@ -149,9 +152,15 @@ class AccountsMenu {
   /// the app has them; null on the iPhone (piece 11).
   final VoidCallback? onNewVault;
 
-  /// Where local vaults aren't allowed here, why, in the core's words:
-  /// "New vault on this device" is off, with them under it.
+  /// Where local vaults aren't allowed here, why, in the core's words for
+  /// making or restoring one: "New vault on this device" is off, with them
+  /// under it, and they take "Restore a backup"'s place.
   final String? newVaultWords;
+
+  /// Restoring a backup of a vault that stays on this device
+  /// (local_vault.dart, `RestoreScreen`), where the app has them; null on
+  /// the iPhone (piece 11).
+  final VoidCallback? onRestore;
 
   /// The ones unlocked now, the one shown first.
   List<AccountEntry> get unlocked => [
@@ -171,12 +180,9 @@ class AccountsMenu {
   /// ([askToDeleteVault]).
   final VoidCallback onSignOut;
 
-  /// More than one account or vault is here.
+  /// More than one account or vault is here: "All accounts" is offered,
+  /// with every unlocked one's items.
   bool get several => accounts.length > 1;
-
-  /// More than one account is signed in: "All accounts" (a local vault's
-  /// items join it with the second half of piece 7).
-  bool get severalAccounts => accounts.where((a) => !a.local).length > 1;
 
   /// As many as may be, accounts and local vaults together: adding one
   /// waits for signing out of another, or deleting a vault.
@@ -710,26 +716,36 @@ class AccountBadge extends StatelessWidget {
 
 /// Which account a new item goes in, where more than one is unlocked: each
 /// unlocked one, the one shown first, or only those [among] names (where a
-/// card or an address Android's autofill offers to save may go). Its id, or
-/// null if the person cancels; without asking, when there's only one.
+/// card or an address Android's autofill offers to save may go). With
+/// [withLocal] (a new item from "All accounts"), each unlocked local vault
+/// too, but not one that's read-only (DESIGN.md in the meta repo, "The
+/// screens (piece 7)", "A new item"); autofill's saving asks among accounts
+/// only until piece 9. Its id, or null if the person cancels; without
+/// asking, when there's only one.
 Future<String?> chooseAccount(
   BuildContext context,
   AccountsMenu menu, {
   List<String>? among,
+  bool withLocal = false,
 }) async {
-  // Only accounts: asking whether a new item goes in a local vault comes
-  // with the second half of piece 7.
   final unlocked = [
     for (final a in menu.unlocked)
-      if (!a.local && (among == null || among.contains(a.id))) a,
+      if ((a.local ? withLocal && a.readOnlyWords == null : true) &&
+          (among == null || among.contains(a.id)))
+        a,
   ];
   if (unlocked.length < 2) {
     return unlocked.length == 1 ? unlocked.single.id : menu.shown;
   }
+  final vaults = unlocked.any((a) => a.local);
   return showDialog<String>(
     context: context,
     builder: (context) => SimpleDialog(
-      title: const Text('Save it in which account?'),
+      title: Text(
+        vaults
+            ? 'Save it in which account or vault?'
+            : 'Save it in which account?',
+      ),
       children: [
         for (final a in unlocked)
           SimpleDialogOption(
@@ -746,9 +762,9 @@ Future<String?> chooseAccount(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(a.label, overflow: TextOverflow.ellipsis),
-                      if (a.name != null)
+                      if (a.local || a.name != null)
                         Text(
-                          a.email,
+                          a.local ? onThisDeviceOnly : a.email,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: context.colors.muted,

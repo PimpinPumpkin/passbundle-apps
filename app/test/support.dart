@@ -375,6 +375,25 @@ class PhoneStandIn {
         case 'forgetPicked':
           forgotten++;
           return null;
+        // The folder an export, a backup, or the sheet is written in
+        // (ExportFile.kt, `prepare`): emptied first.
+        case 'exportFolder':
+          final folder = Directory('${exports.path}/export');
+          if (folder.existsSync()) folder.deleteSync(recursive: true);
+          folder.createSync();
+          return folder.path;
+        // The phone's picker, handed it: it keeps a copy where [keeps] says
+        // (in [exports], by its name), and leaves the file where it was, so
+        // a test sees the app delete it.
+        case 'exportFile':
+          final args = Map<String, dynamic>.from(call.arguments as Map);
+          handedOn.add(args['name'] as String);
+          if (keeps) {
+            File(
+              args['path'] as String,
+            ).copySync('${exports.path}/${args['name']}');
+          }
+          return {'ok': true, 'saved': keeps};
         case 'autofillStatus':
           return android?.status ?? iphone?.status;
         case 'turnOnAutofill':
@@ -433,6 +452,12 @@ class PhoneStandIn {
   final picks = <Map<String, Object?>?>[];
   final pickedWith = <Map<String, dynamic>>[];
   var forgotten = 0;
+
+  /// Where the phone's picker keeps what it's handed (an export, a backup),
+  /// and whether it keeps it; the names it was handed, in turn.
+  final exports = Directory.systemTemp.createTempSync('pb-phone-exports-');
+  var keeps = true;
+  final handedOn = <String>[];
 
   /// Android's autofill and passkeys, on an Android phone.
   final AndroidStandIn? android;

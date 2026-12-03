@@ -22,8 +22,10 @@
 // and color, when it locks, the sheet, and "Delete this vault", with the
 // device's after them; none of an account's (a server, the web vault,
 // sign-in requests, plans, websites' icons) and, before piece 8, no PIN or
-// biometrics. The second half of piece 7 adds its last backup, a new master
-// password, and stronger KDF settings here.
+// biometrics. With them, when it was last backed up and "Save a backup", and
+// "Change master password" (the second half of piece 7). Raising its KDF
+// settings comes when the app's defaults change. With any account or vault
+// shown, on computers and Android, "Restore a backup" ([RestoreScreen]).
 import 'package:flutter/material.dart';
 
 import 'accounts.dart';
@@ -97,12 +99,17 @@ class SettingsList extends StatefulWidget {
     this.onSignOut,
     this.local = false,
     this.readOnlyWords,
+    this.onRestore,
   });
 
   /// On a computer, signing out of the account shown ([email]), once the
   /// person says so (main.dart asks): a phone's [menu] has it. For a local
   /// vault, deleting it.
   final VoidCallback? onSignOut;
+
+  /// On a computer, restoring a backup of a vault that stays on a device
+  /// (main.dart shows [RestoreScreen]): a phone's [menu] has it.
+  final VoidCallback? onRestore;
 
   /// A local vault's settings ([email] is its name), and where local vaults
   /// aren't allowed now, why it's read-only.
@@ -148,6 +155,19 @@ class _SettingsListState extends State<SettingsList> {
 
   /// Browsers trusted for Android's autofill (none elsewhere).
   List<Map<String, String>> browsers = const [];
+
+  /// A local vault's: when it was last backed up (`pb_local_backup_status`),
+  /// read again once one is saved.
+  late Map<String, dynamic> backupStatus = widget.local
+      ? core.localBackupStatus(Core.account)
+      : const {};
+
+  /// Restoring a backup, where the app has local vaults: whether this
+  /// device allows it now, and why not (`pb_local_allowed`), asked first.
+  VoidCallback? get onRestore => widget.onRestore ?? widget.menu?.onRestore;
+  late final Map<String, dynamic>? restoreAllowed = onRestore == null
+      ? null
+      : core.localVaultsAllowed();
   bool working = false;
   String? note;
   late ThemeMode? mode = widget.mode;
@@ -455,8 +475,38 @@ class _SettingsListState extends State<SettingsList> {
           }
         },
       ),
-      // The second half of piece 7: the last backup, saving one, a new
-      // master password, and stronger KDF settings go here.
+      // When it was last backed up, and saving one (no master password).
+      ListTile(
+        key: const ValueKey('settings-backup'),
+        leading: const Icon(Icons.save_alt_rounded),
+        title: const Text('Save a backup'),
+        subtitle: Text(
+          lastBackupWords(backupStatus),
+          key: const ValueKey('settings-last-backup'),
+        ),
+        onTap: () async {
+          final messenger = ScaffoldMessenger.maybeOf(context);
+          final said = await saveBackup(Core.account, named?.name ?? widget.email);
+          if (!mounted) return;
+          setState(() => backupStatus = core.localBackupStatus(Core.account));
+          if (said != null) {
+            messenger?.showSnackBar(SnackBar(content: Text(said)));
+          }
+        },
+      ),
+      // A new master password, typed twice, after the current one; not
+      // while it's read-only.
+      ListTile(
+        key: const ValueKey('settings-change-password'),
+        leading: const Icon(Icons.password_rounded),
+        title: const Text('Change master password'),
+        enabled: widget.readOnlyWords == null,
+        onTap: () => changeMasterPassword(
+          context,
+          id: Core.account,
+          name: named?.name ?? widget.email,
+        ),
+      ),
       if (widget.onSignOut case final delete? when widget.menu == null)
         ListTile(
           key: const ValueKey('settings-delete-vault'),
@@ -732,6 +782,27 @@ class _SettingsListState extends State<SettingsList> {
               ),
             ],
           ),
+        // Restoring a backup of a vault that stays on a device, with any
+        // account or vault shown: off, with why, where this device doesn't
+        // allow local vaults.
+        if ((onRestore, restoreAllowed) case (final restore?, final allowed?))
+          SettingsGroup(
+            title: 'Vaults on this device',
+            children: [
+              ListTile(
+                key: const ValueKey('settings-restore'),
+                leading: const Icon(Icons.restore_rounded),
+                title: const Text('Restore a backup'),
+                subtitle: Text(
+                  allowed['allowed'] == true
+                      ? 'From a backup file PassBundle saved'
+                      : allowed['words'] as String? ?? '',
+                ),
+                enabled: allowed['allowed'] == true,
+                onTap: restore,
+              ),
+            ],
+          ),
         // And the web vault, which opens in the browser, with the account's
         // own settings there.
         if (isPhone && webVault != null)
@@ -855,11 +926,15 @@ class SettingsDialog extends StatelessWidget {
     this.onSignOut,
     this.local = false,
     this.readOnlyWords,
+    this.onRestore,
   });
 
   /// A local vault's (local_vault.dart).
   final bool local;
   final String? readOnlyWords;
+
+  /// Restoring a backup: Settings closes, then main.dart shows the page.
+  final VoidCallback? onRestore;
 
   /// With more than one account signed in, the one these settings are for.
   final String? account;
@@ -906,6 +981,12 @@ class SettingsDialog extends StatelessWidget {
                         Navigator.pop(context);
                         onSignOut!();
                       },
+                onRestore: onRestore == null
+                    ? null
+                    : () {
+                        Navigator.pop(context);
+                        onRestore!();
+                      },
               ),
             ),
           ),
@@ -937,11 +1018,15 @@ class SettingsButton extends StatelessWidget {
     this.onSignOut,
     this.local = false,
     this.readOnlyWords,
+    this.onRestore,
   });
 
   /// A local vault's (local_vault.dart).
   final bool local;
   final String? readOnlyWords;
+
+  /// Restoring a backup ([SettingsDialog]).
+  final VoidCallback? onRestore;
 
   final Color? color;
 
@@ -969,6 +1054,7 @@ class SettingsButton extends StatelessWidget {
       onSignOut: onSignOut,
       local: local,
       readOnlyWords: readOnlyWords,
+      onRestore: onRestore,
     ),
   );
 }
@@ -984,6 +1070,7 @@ Future<void> showSettingsDialog(
   VoidCallback? onSignOut,
   bool local = false,
   String? readOnlyWords,
+  VoidCallback? onRestore,
 }) => showDialog<void>(
   context: context,
   builder: (_) => SettingsDialog(
@@ -994,5 +1081,6 @@ Future<void> showSettingsDialog(
     onSignOut: onSignOut,
     local: local,
     readOnlyWords: readOnlyWords,
+    onRestore: onRestore,
   ),
 );
