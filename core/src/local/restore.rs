@@ -70,7 +70,15 @@ fn read(path: &Path) -> Result<Checked<File>, FileError> {
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path)?;
+    let file = match options.open(path) {
+        Ok(file) => file,
+        // Windows won't open a folder as a file, and says access is
+        // denied: it's refused as not a vault, as it is elsewhere.
+        Err(_) if std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) => {
+            return Err(FileError::NotAVault);
+        }
+        Err(error) => return Err(error.into()),
+    };
     if !file.metadata()?.is_file() {
         return Err(FileError::NotAVault);
     }
