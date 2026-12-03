@@ -168,9 +168,10 @@ fn fill(from: &mut impl Read, into: &mut [u8]) -> io::Result<usize> {
 }
 
 /// The vaults' own file in the app's folder (DESIGN.md, "Where it lives"),
-/// beside `accounts.json` and never in it. Piece 5 keeps only when each was
-/// last backed up there; piece 7 adds names, colors, order, and the vault
-/// shown. Every part of it this version doesn't know is kept as it is.
+/// beside `accounts.json` and never in it. Piece 5 keeps when each was last
+/// backed up there; piece 7 adds names, colors, order, and the vault shown
+/// (listed.rs). Every part of it this version doesn't know is kept as it
+/// is.
 const LOCAL_JSON: &str = "local.json";
 
 /// When a vault was last backed up on this device, and which of its saves.
@@ -201,7 +202,7 @@ fn local_text(app: &Path) -> io::Result<Option<String>> {
 
 /// `local.json`, read: None if it isn't there, can't be read, or isn't a
 /// JSON object.
-fn read_local(app: &Path) -> Option<Map<String, Value>> {
+pub(super) fn read_local(app: &Path) -> Option<Map<String, Value>> {
     match serde_json::from_str(&local_text(app).ok()??) {
         Ok(Value::Object(local)) => Some(local),
         _ => None,
@@ -228,15 +229,14 @@ pub(super) fn last_backup(app: &Path, id: &FolderId) -> Option<LastBackup> {
     })
 }
 
-/// Changes one vault's entry in `local.json` (made if it isn't there),
-/// keeping everything it doesn't touch. `None` takes the entry out. Refused,
-/// with nothing written, when what's there isn't the form this reads: it's
-/// never written over.
-fn change_entry(
+/// Changes `local.json` as JSON values (made if it isn't there), keeping
+/// everything `change` doesn't touch, at every level. Refused, with nothing
+/// written, when what's there isn't a JSON object or can't be read, or
+/// `change` refuses it (`refused`): it's never written over. `change` says
+/// whether there's anything to write.
+pub(super) fn change_local(
     app: &Path,
-    id: &FolderId,
-    change: impl FnOnce(&mut Map<String, Value>),
-    remove: bool,
+    change: impl FnOnce(&mut Map<String, Value>, LocalError) -> Result<bool, LocalError>,
 ) -> Result<(), LocalError> {
     let store = Store::new(app);
     let refused = LocalError::Disk { full: false };
@@ -248,19 +248,41 @@ fn change_entry(
         },
         Err(_) => return Err(refused),
     };
-    let vaults = local
-        .entry("vaults")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Value::Array(vaults) = vaults else {
-        return Err(refused);
-    };
-    let at = vaults.iter().position(|entry| entry["id"] == id.as_str());
-    if remove {
-        let Some(at) = at else {
-            return Ok(());
+    if !change(&mut local, refused)? {
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(local)).expect("JSON always writes");
+    store.write(LOCAL_JSON, &text).map_err(|error| match error {
+        crate::Error::Disk { full } => LocalError::Disk { full },
+        _ => LocalError::Disk { full: false },
+    })
+}
+
+/// Changes one vault's entry in `local.json` (made if it isn't there, at
+/// the end of the list), keeping everything it doesn't touch. `remove`
+/// takes the entry out. Refused, with nothing written, when what's there
+/// isn't the form this reads: it's never written over.
+pub(super) fn change_entry(
+    app: &Path,
+    id: &FolderId,
+    change: impl FnOnce(&mut Map<String, Value>),
+    remove: bool,
+) -> Result<(), LocalError> {
+    change_local(app, |local, refused| {
+        let vaults = local
+            .entry("vaults")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Value::Array(vaults) = vaults else {
+            return Err(refused);
         };
-        vaults.remove(at);
-    } else {
+        let at = vaults.iter().position(|entry| entry["id"] == id.as_str());
+        if remove {
+            let Some(at) = at else {
+                return Ok(false);
+            };
+            vaults.remove(at);
+            return Ok(true);
+        }
         let at = at.unwrap_or_else(|| {
             vaults.push(json!({ "id": id.as_str() }));
             vaults.len() - 1
@@ -269,11 +291,7 @@ fn change_entry(
             return Err(refused);
         };
         change(entry);
-    }
-    let text = serde_json::to_string_pretty(&Value::Object(local)).expect("JSON always writes");
-    store.write(LOCAL_JSON, &text).map_err(|error| match error {
-        crate::Error::Disk { full } => LocalError::Disk { full },
-        _ => LocalError::Disk { full: false },
+        Ok(true)
     })
 }
 

@@ -185,6 +185,10 @@ pub enum Error {
     /// Adding an account to a device that has the most it keeps
     /// (accounts.rs, `MOST`).
     TooManyAccounts,
+    /// The same, where local vaults are among them: accounts and local
+    /// vaults count together (DESIGN.md in the meta repo, "Beside
+    /// accounts").
+    TooManyAccountsAndVaults,
     /// Adding an account that's on this device already under another
     /// email or server: the server says it's the same account (its id).
     AlreadyHere,
@@ -444,6 +448,7 @@ impl fmt::Display for Error {
             Error::NoNewAccounts(NoNewAccounts::Closed) => write!(f, "This server isn't taking new accounts."),
             Error::NoNewAccounts(NoNewAccounts::Address) => write!(f, "New accounts aren't open for that address."),
             Error::TooManyAccounts => write!(f, "PassBundle keeps up to {} accounts on this device. Sign out of one to add another.", crate::accounts::MOST),
+            Error::TooManyAccountsAndVaults => write!(f, "PassBundle keeps up to {} accounts and vaults on this device. Delete a vault or sign out of an account to add another.", crate::accounts::MOST),
             Error::AlreadyHere => write!(f, "That account is in PassBundle on this device already, under another email or server. Sign out of it there first."),
             Error::TwoStep(sentence) => write!(f, "{sentence}"),
             Error::KeyPin(KeyPin::Asks { .. }) => write!(f, "This security key asks for its PIN."),

@@ -17,6 +17,13 @@
 // the person's own passwords are weak, reused, or exposed (own_health.dart),
 // as a computer's Health says, and expiration reminders while PassBundle is
 // closed (closed_reminders.dart).
+//
+// A vault that stays on this device (local_vault.dart) has its own: its name
+// and color, when it locks, the sheet, and "Delete this vault", with the
+// device's after them; none of an account's (a server, the web vault,
+// sign-in requests, plans, websites' icons) and, before piece 8, no PIN or
+// biometrics. The second half of piece 7 adds its last backup, a new master
+// password, and stronger KDF settings here.
 import 'package:flutter/material.dart';
 
 import 'accounts.dart';
@@ -24,6 +31,7 @@ import 'autofill_offer.dart';
 import 'closed_reminders.dart';
 import 'core.dart';
 import 'icons.dart';
+import 'local_vault.dart';
 import 'own_health.dart';
 import 'pin.dart';
 import 'plan.dart';
@@ -87,11 +95,19 @@ class SettingsList extends StatefulWidget {
     this.mode,
     this.onMode,
     this.onSignOut,
+    this.local = false,
+    this.readOnlyWords,
   });
 
   /// On a computer, signing out of the account shown ([email]), once the
-  /// person says so (main.dart asks): a phone's [menu] has it.
+  /// person says so (main.dart asks): a phone's [menu] has it. For a local
+  /// vault, deleting it.
   final VoidCallback? onSignOut;
+
+  /// A local vault's settings ([email] is its name), and where local vaults
+  /// aren't allowed now, why it's read-only.
+  final bool local;
+  final String? readOnlyWords;
 
   /// With more than one account signed in, the one these settings are for:
   /// its name and color are set here (accounts.dart).
@@ -119,7 +135,7 @@ class _SettingsListState extends State<SettingsList> {
 
   /// On a phone, the organizations whose admins see how many of the
   /// person's own passwords are weak, reused, or exposed (own_health.dart).
-  late final List<String> seenBy = isPhone
+  late final List<String> seenBy = isPhone && !widget.local
       ? core.ownHealthSeenBy()
       : const [];
   Map<String, dynamic>? status;
@@ -156,6 +172,9 @@ class _SettingsListState extends State<SettingsList> {
   }
 
   Future<void> refresh() async {
+    // A local vault's PIN and biometrics come with piece 8, and autofill
+    // with piece 9: none of their rows.
+    if (widget.local) return;
     // A PIN's row comes on its own, so the rest doesn't wait for it.
     Core.pinStatus().then((next) {
       if (mounted) setState(() => pin = next);
@@ -294,8 +313,9 @@ class _SettingsListState extends State<SettingsList> {
   }
 
   /// Whether unlocking with biometrics can work here at all: not on a Mac
-  /// without Touch ID, or on Linux, which say it's unsupported.
-  bool get unlockOffered => status?['status'] != 'unsupported';
+  /// without Touch ID, or on Linux, which say it's unsupported; and not for
+  /// a local vault before piece 8.
+  bool get unlockOffered => !widget.local && status?['status'] != 'unsupported';
 
   /// Whether the Unlock group has anything to show: biometrics, a PIN, or
   /// the wait for them.
@@ -396,6 +416,57 @@ class _SettingsListState extends State<SettingsList> {
     );
   }
 
+  /// A local vault's own group: on a computer its name, "On this device
+  /// only", its name and color, and "Delete this vault"; on a phone (whose
+  /// Accounts group has the rest) what's said about it. With the sheet, and
+  /// where local vaults aren't allowed now, why it's read-only.
+  Widget localVault(AccountEntry? named) => SettingsGroup(
+    key: const ValueKey('settings-local-vault'),
+    title: 'This vault',
+    footer:
+        widget.readOnlyWords ??
+        'Its name and color are kept on this device, and when it locks is '
+            'its own.',
+    children: [
+      if (widget.menu == null) ...[
+        ListTile(
+          title: Text(
+            named?.label ?? vaultName(widget.email),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          subtitle: const Text(onThisDeviceOnly),
+        ),
+        if (named != null)
+          AccountLabelEditor(key: ValueKey(named.id), entry: named),
+      ],
+      ListTile(
+        key: const ValueKey('settings-sheet'),
+        leading: const Icon(Icons.description_outlined),
+        title: const Text('Save the sheet'),
+        subtitle: const Text(
+          'A page to fill in by hand and keep as you\'d keep a passport',
+        ),
+        onTap: () async {
+          final messenger = ScaffoldMessenger.maybeOf(context);
+          final said = await saveSheet();
+          if (said != null) {
+            messenger?.showSnackBar(SnackBar(content: Text(said)));
+          }
+        },
+      ),
+      // The second half of piece 7: the last backup, saving one, a new
+      // master password, and stronger KDF settings go here.
+      if (widget.onSignOut case final delete? when widget.menu == null)
+        ListTile(
+          key: const ValueKey('settings-delete-vault'),
+          leading: const Icon(Icons.delete_outline_rounded),
+          title: const Text('Delete this vault'),
+          onTap: delete,
+        ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -439,7 +510,9 @@ class _SettingsListState extends State<SettingsList> {
         // name and color where there are others, its settings in the web
         // vault, and signing out of it. What follows is its own until the
         // device's settings, which say so.
-        if (widget.menu == null && email != null)
+        if (widget.local && widget.menu == null && email != null)
+          localVault(named)
+        else if (widget.menu == null && email != null)
           SettingsGroup(
             title: 'Account',
             footer: several
@@ -498,9 +571,11 @@ class _SettingsListState extends State<SettingsList> {
               style: TextStyle(color: scheme.error, fontSize: 13),
             ),
           ),
-        // The same card the vault offers as it opens, on or not.
-        if (isAndroid) const AutofillCard(heading: 'Autofill'),
-        if (isIPhone) const AutofillCard(heading: 'AutoFill'),
+        // The same card the vault offers as it opens, on or not. Not for a
+        // local vault, which autofill fills from with piece 9.
+        if (isAndroid && !widget.local)
+          const AutofillCard(heading: 'Autofill'),
+        if (isIPhone && !widget.local) const AutofillCard(heading: 'AutoFill'),
         SettingsGroup(
           title: 'Locking',
           footer: policyWait(policy),
@@ -522,10 +597,12 @@ class _SettingsListState extends State<SettingsList> {
             ),
           ],
         ),
-        SignInRequestsSettings(
-          email: email,
-          touchIdOn: isMac && status?['status'] == 'setUp',
-        ),
+        // Sign-in requests are an account's: a local vault has no server.
+        if (!widget.local)
+          SignInRequestsSettings(
+            email: email,
+            touchIdOn: isMac && status?['status'] == 'setUp',
+          ),
         // On a phone: who sees how many of this account's own passwords are
         // weak, reused, or exposed, as Health says it.
         if (seenByLine(seenBy) case final line?)
@@ -548,8 +625,10 @@ class _SettingsListState extends State<SettingsList> {
               : null,
           children: [
             // Each icon tells the server a website the person has a login
-            // for; upstream's apps let them turn that off.
-            SwitchListTile(
+            // for; upstream's apps let them turn that off. A local vault
+            // shows none (choice 8), so it isn't offered there.
+            if (!widget.local)
+              SwitchListTile(
               key: const ValueKey('show-icons'),
               value: siteIcons.on,
               onChanged: (on) {
@@ -600,7 +679,7 @@ class _SettingsListState extends State<SettingsList> {
         // On a phone: expiration reminders while PassBundle is closed, the
         // device's, for every account on it.
         if (isPhone) const ClosedRemindersSetting(),
-        if (browsers.isNotEmpty)
+        if (browsers.isNotEmpty && !widget.local)
           SettingsGroup(
             title: 'Browsers you trust for autofill',
             footer: "PassBundle fills a website's logins in these too.",
@@ -625,9 +704,11 @@ class _SettingsListState extends State<SettingsList> {
         // a file (transfer.dart).
         if (isPhone)
           SettingsGroup(
-            title: 'Import and export',
+            title: widget.local ? 'Export' : 'Import and export',
             children: [
-              ListTile(
+              // A local vault's imports come with piece 10.
+              if (!widget.local)
+                ListTile(
                 key: const ValueKey('import'),
                 leading: const Icon(Icons.file_download_outlined),
                 title: const Text('Import'),
@@ -668,12 +749,15 @@ class _SettingsListState extends State<SettingsList> {
             ],
           ),
         // The plans, where the server enforces them (plan.dart): their
-        // state, never a way to pay.
-        const PlanSettings(),
+        // state, never a way to pay. An account's only.
+        if (!widget.local) const PlanSettings(),
         // On a phone: each account (the one these settings are for marked),
         // adding one, and signing out of this one; then, with more than one,
         // this one's name and color, in the same group.
-        if (widget.menu case final menu?)
+        if (widget.menu case final menu?) ...[
+          // On a phone, a local vault's own first: what's said about it,
+          // and the sheet.
+          if (widget.local) localVault(null),
           SettingsGroup(
             title: 'Accounts',
             footer: menu.several
@@ -681,10 +765,12 @@ class _SettingsListState extends State<SettingsList> {
                 : null,
             children: [
               AccountsList(menu: menu),
-              if (named != null)
-                AccountLabelEditor(key: ValueKey(named.id), entry: named),
+              if (named ?? (widget.local ? menu.entry(menu.shown) : null)
+                  case final entry?)
+                AccountLabelEditor(key: ValueKey(entry.id), entry: entry),
             ],
           ),
+        ],
         // About: the logo, and this version where the app knows it.
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 32, 4, 8),
@@ -719,6 +805,8 @@ class SettingsPage extends StatelessWidget {
     this.menu,
     this.mode,
     this.onMode,
+    this.local = false,
+    this.readOnlyWords,
   });
 
   final String? email;
@@ -726,6 +814,10 @@ class SettingsPage extends StatelessWidget {
   final AccountsMenu? menu;
   final ThemeMode? mode;
   final ValueChanged<ThemeMode>? onMode;
+
+  /// A local vault's (local_vault.dart).
+  final bool local;
+  final String? readOnlyWords;
 
   @override
   Widget build(BuildContext context) => Column(
@@ -742,6 +834,8 @@ class SettingsPage extends StatelessWidget {
               menu: menu,
               mode: mode,
               onMode: onMode,
+              local: local,
+              readOnlyWords: readOnlyWords,
             ),
           ],
         ),
@@ -759,7 +853,13 @@ class SettingsDialog extends StatelessWidget {
     this.email,
     this.server,
     this.onSignOut,
+    this.local = false,
+    this.readOnlyWords,
   });
+
+  /// A local vault's (local_vault.dart).
+  final bool local;
+  final String? readOnlyWords;
 
   /// With more than one account signed in, the one these settings are for.
   final String? account;
@@ -798,6 +898,8 @@ class SettingsDialog extends StatelessWidget {
                 named: named,
                 email: email,
                 server: server,
+                local: local,
+                readOnlyWords: readOnlyWords,
                 onSignOut: onSignOut == null
                     ? null
                     : () {
@@ -833,7 +935,13 @@ class SettingsButton extends StatelessWidget {
     this.email,
     this.server,
     this.onSignOut,
+    this.local = false,
+    this.readOnlyWords,
   });
+
+  /// A local vault's (local_vault.dart).
+  final bool local;
+  final String? readOnlyWords;
 
   final Color? color;
 
@@ -859,6 +967,8 @@ class SettingsButton extends StatelessWidget {
       email: email,
       server: server,
       onSignOut: onSignOut,
+      local: local,
+      readOnlyWords: readOnlyWords,
     ),
   );
 }
@@ -872,6 +982,8 @@ Future<void> showSettingsDialog(
   String? email,
   String? server,
   VoidCallback? onSignOut,
+  bool local = false,
+  String? readOnlyWords,
 }) => showDialog<void>(
   context: context,
   builder: (_) => SettingsDialog(
@@ -880,5 +992,7 @@ Future<void> showSettingsDialog(
     email: email,
     server: server,
     onSignOut: onSignOut,
+    local: local,
+    readOnlyWords: readOnlyWords,
   ),
 );

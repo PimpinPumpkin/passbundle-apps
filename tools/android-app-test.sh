@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The app's tests on an Android phone or emulator (docs/phones.md, "Order and
 # tests"): builds the core for the device adb sees, makes the test's fixtures
-# (tools/phone-test-fixtures.sh), and runs app/integration_test on it. Needs what android-core.sh
+# (tools/phone-test-fixtures.sh), and runs app/integration_test on it: the
+# phone tests, then a vault that stays on the phone. Needs what android-core.sh
 # needs, plus Flutter and openssl. ANDROID_SERIAL picks the device.
 #
 # With PB_TEST_SERVER set to a test server on this computer
@@ -45,3 +46,7 @@ cd app
 # Each test's own output: a summary alone says nothing about one that didn't
 # finish.
 flutter test integration_test/phone_test.dart -d "$serial" --reporter expanded ${defines[@]+"${defines[@]}"}
+# A vault that stays on the phone, made and used with nothing sent (Android's
+# count of the app's bytes the same after as before), then beside accounts
+# in the account menu, five in all.
+flutter test integration_test/local_vault_test.dart integration_test/local_vault_menu_test.dart -d "$serial" --reporter expanded

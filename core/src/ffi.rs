@@ -626,14 +626,18 @@ fn state_of(state: State) -> Value {
     }
 }
 
-/// The accounts signed in here, as the account menu shows them: `{active,
-/// accounts: [{id, server, email, state, name, tone}], most, tones, last:
-/// {server, email}}`. `active` is the one the screens show (null when none
-/// is signed in); `name` what the person calls an account (null until they
-/// name it), and `tone` its color, one of `tones`; `last` the server and
-/// email last signed in to or out of.
+/// The accounts signed in here, and the local vaults after them, as the
+/// account menu shows them: `{active, accounts: [{id, server, email, state,
+/// name, tone}], most, tones, last: {server, email}}`. `active` is the one
+/// the screens show (null when there's none); `name` what the person calls
+/// an account (null until they name it), and `tone` its color, one of
+/// `tones`; `last` the server and email last signed in to or out of. A
+/// local vault (DESIGN.md in the meta repo, "The screens (piece 7)") has
+/// `local: true`, no server or email, its `name` (null for "On this
+/// device") and `tone` from local.json, and whether it's read-only here
+/// (`readOnly`, as `local_state` says it).
 fn accounts_json(accounts: &Accounts) -> Value {
-    let list: Vec<Value> = accounts
+    let mut list: Vec<Value> = accounts
         .summaries()
         .into_iter()
         .map(|a| {
@@ -647,8 +651,25 @@ fn accounts_json(accounts: &Accounts) -> Value {
             })
         })
         .collect();
+    let vaults = accounts.local_summaries();
+    if !vaults.is_empty() {
+        let (read_only, words) = read_only();
+        for v in vaults {
+            list.push(json!({
+                "id": v.id,
+                "local": true,
+                "server": null,
+                "email": null,
+                "state": if v.unlocked { "unlocked" } else { "locked" },
+                "name": v.name,
+                "tone": v.tone,
+                "readOnly": read_only,
+                "readOnlyWords": words,
+            }));
+        }
+    }
     json!({
-        "active": accounts.active(),
+        "active": accounts.shown(),
         "accounts": list,
         "most": crate::accounts::MOST,
         "tones": crate::accounts::TONES,
@@ -785,13 +806,39 @@ pub unsafe extern "C" fn pb_open(dir: *const c_char, memory_secrets: bool) -> *m
 fn opened(accounts: &Accounts) -> Value {
     let mut answer = accounts_json(accounts);
     answer["ok"] = json!(true);
-    let active = accounts.active().unwrap_or_default().to_owned();
-    if let (Value::Object(map), Value::Object(state)) =
-        (&mut answer, state_of(accounts.state(&active)))
+    let shown = accounts.shown().unwrap_or_default().to_owned();
+    if let (Value::Object(map), Value::Object(state)) = (&mut answer, state_json(accounts, &shown))
     {
         map.extend(state);
     }
     answer
+}
+
+/// An account's state (`state_of`), or a local vault's (`local_state`).
+fn state_json(accounts: &Accounts, id: &str) -> Value {
+    match accounts.local_ref(id) {
+        Some(vault) => local_state(accounts, vault),
+        None => state_of(accounts.state(id)),
+    }
+}
+
+/// Whether local vaults are read-only here now, and the words for one
+/// that's here (DESIGN.md in the meta repo, "The managed setting (piece
+/// 6)"): `pb_local_allowed`'s `why`, read again now, or null.
+fn read_only() -> (Option<&'static str>, Option<String>) {
+    match crate::managed::local_vaults() {
+        crate::managed::LocalVaults::Allowed => (None, None),
+        why => (
+            why.why(),
+            Some(
+                LocalError::Off {
+                    why,
+                    existing: true,
+                }
+                .to_string(),
+            ),
+        ),
+    }
 }
 
 /// The accounts signed in here (`accounts_json`), and the state of the one
@@ -801,8 +848,9 @@ pub extern "C" fn pb_accounts() -> *mut c_char {
     with_accounts(|accounts| opened(accounts))
 }
 
-/// The screens show this account now; the one they showed stays as it is,
-/// unlocked or locked. Answers as `pb_accounts`, or the words to show.
+/// The screens show this account, or local vault, now; the one they showed
+/// stays as it is, unlocked or locked. Answers as `pb_accounts`, or the
+/// words to show.
 ///
 /// # Safety
 /// `account` is null or a NUL-terminated UTF-8 string, valid for the call.
@@ -810,9 +858,6 @@ pub extern "C" fn pb_accounts() -> *mut c_char {
 pub unsafe extern "C" fn pb_switch(account: *const c_char) -> *mut c_char {
     let account = text(account);
     with_accounts(|accounts| match accounts.switch(&account) {
-        // The account menu shows local vaults with piece 7 (`switch` finds
-        // no account by a local vault's id, and changes nothing).
-        Err(_) if accounts.is_local(&account) => NotLocal::NotYet.refused(),
         Ok(()) => opened(accounts),
         Err(e) => failed(e),
     })
@@ -833,12 +878,18 @@ pub unsafe extern "C" fn pb_set_account_label(
     let account = text(account);
     let label: Value = serde_json::from_str(&text(label)).unwrap_or(Value::Null);
     let (name, tone) = (label["name"].as_str(), label["tone"].as_str());
-    with_accounts(|accounts| match accounts.set_label(&account, name, tone) {
-        // A local vault's name and color are local.json's, with piece 7
-        // (`set_label` finds no account by its id, and changes nothing).
-        Err(_) if accounts.is_local(&account) => NotLocal::NotYet.refused(),
-        Ok(()) => opened(accounts),
-        Err(e) => failed(e),
+    with_accounts(|accounts| {
+        // A local vault's name and color are local.json's (piece 7).
+        if accounts.is_local(&account) {
+            return match accounts.set_local_label(&account, name, tone) {
+                Ok(()) => opened(accounts),
+                Err(e) => local_failed(e),
+            };
+        }
+        match accounts.set_label(&account, name, tone) {
+            Ok(()) => opened(accounts),
+            Err(e) => failed(e),
+        }
     })
 }
 
@@ -1203,20 +1254,27 @@ pub extern "C" fn pb_servers() -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn pb_state(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_accounts(|accounts| match accounts.local(&account) {
-        Some(vault) => local_state(vault),
-        None => state_of(accounts.state(&account)),
-    })
+    with_accounts(|accounts| state_json(accounts, &account))
 }
 
 /// A local vault's state, as `pb_state` says an account's: locked or
-/// unlocked, with no server or email, and `local: true`.
-fn local_state(vault: &LocalVault) -> Value {
+/// unlocked, with no server or email, and `local: true`; with its `name`
+/// (null for "On this device") and `tone`, and whether it's read-only here,
+/// read again now (`readOnly`: "managed", "off", or "notRead", with the
+/// words for a vault that's here, `readOnlyWords`; null when it isn't).
+fn local_state(accounts: &Accounts, vault: &LocalVault) -> Value {
+    let id = vault.id().as_str();
+    let listed = accounts.local_summaries().into_iter().find(|v| v.id == id);
+    let (read_only, words) = read_only();
     json!({
         "state": if vault.is_unlocked() { "unlocked" } else { "locked" },
         "server": null,
         "email": null,
         "local": true,
+        "name": listed.as_ref().and_then(|v| v.name.clone()),
+        "tone": listed.map(|v| v.tone),
+        "readOnly": read_only,
+        "readOnlyWords": words,
     })
 }
 
@@ -1861,10 +1919,7 @@ pub unsafe extern "C" fn pb_lock(account: *const c_char) -> *mut c_char {
     let account = text(account);
     with_accounts(|accounts| {
         accounts.lock(&account);
-        match accounts.local(&account) {
-            Some(vault) => local_state(vault),
-            None => state_of(accounts.state(&account)),
-        }
+        state_json(accounts, &account)
     })
 }
 
@@ -2961,6 +3016,28 @@ pub unsafe extern "C" fn pb_item(account: *const c_char, id: *const c_char) -> *
             // Attachments come to local vaults with piece 12.
             view["changesAttachments"] = json!(false);
             view["local"] = json!(true);
+            // A kind the apps can't edit yet says so, where an account's
+            // says the web vault edits it (DESIGN.md in the meta repo,
+            // "What works and what doesn't"; the words are the refusal's).
+            if !app_edits && may_edit && !item.deleted {
+                view["cantEditKind"] = json!(LocalError::CantEditKind.to_string());
+            }
+            // Its server keeps an account's item's versions: a local
+            // vault's has none.
+            view["permissions"]["viewHistory"] = json!(false);
+            view["permissions"]["clearHistory"] = json!(false);
+            // Read-only where local vaults aren't allowed now (piece 6): no
+            // Edit and no trash, as the core refuses both.
+            if let (Some(why), _) = read_only() {
+                view["readOnly"] = json!(why);
+                view["editable"] = json!(false);
+                view["permissions"]["edit"] = json!(false);
+                view["permissions"]["delete"] = json!(false);
+                view["changesAttachments"] = json!(false);
+                if let Value::Object(map) = &mut view {
+                    map.remove("cantEditKind");
+                }
+            }
         }
         view
     })
@@ -5891,17 +5968,26 @@ pub extern "C" fn pb_test_browsers_read() -> *mut c_char {
 /// now: `{ok, allowed, why}`, with `why` null when they may, else
 /// `"managed"` (the device is managed and doesn't say `on`), `"off"`
 /// (nothing manages it, and it says `off`), or `"notRead"` (a phone whose
-/// own code hasn't handed the core its managed configuration yet). A vault
-/// already here still opens, backs up, exports, and deletes, and nothing
-/// else. Read again at each call.
+/// own code hasn't handed the core its managed configuration yet), with the
+/// words the screens say for making or restoring one (`words`, only then).
+/// A vault already here still opens, backs up, exports, and deletes, and
+/// nothing else (`pb_state` says its own words). Read again at each call.
 #[no_mangle]
 pub extern "C" fn pb_local_allowed() -> *mut c_char {
     let here = crate::managed::local_vaults();
-    out(json!({
+    let mut answer = json!({
         "ok": true,
         "allowed": here == crate::managed::LocalVaults::Allowed,
         "why": here.why(),
-    }))
+    });
+    if here != crate::managed::LocalVaults::Allowed {
+        answer["words"] = json!(LocalError::Off {
+            why: here,
+            existing: false
+        }
+        .to_string());
+    }
+    out(answer)
 }
 
 /// The iPhone's app delegate hands the core the MDM's managed app
@@ -5931,6 +6017,7 @@ pub unsafe extern "C" fn pb_set_managed(
 /// Stands in for the places an administrator sets the managed values, for
 /// tests (the test-hooks feature): `{"ServerUrl", "OrgKeyFingerprint",
 /// "LocalVaults"}`, each text or left out, read in their place from now;
+/// `{"notRead": true}`, a phone whose own code hasn't handed them on yet;
 /// anything that isn't that (`null`, or nothing) goes back to the places.
 ///
 /// # Safety
@@ -5939,6 +6026,15 @@ pub unsafe extern "C" fn pb_set_managed(
 #[no_mangle]
 pub unsafe extern "C" fn pb_test_managed(given: *const c_char) -> *mut c_char {
     let given: Option<serde_json::Map<String, Value>> = serde_json::from_str(&text(given)).ok();
+    // A phone before its own code handed the values on: the screens' words
+    // for it, on a computer (piece 7).
+    if given
+        .as_ref()
+        .is_some_and(|values| values.get("notRead") == Some(&json!(true)))
+    {
+        crate::managed::test_hooks::give_not_read();
+        return out(json!({ "ok": true }));
+    }
     let policy = given.map(|values| {
         let value = |name: &str| values.get(name).and_then(Value::as_str).map(str::to_owned);
         crate::managed::Policy {
@@ -5951,11 +6047,48 @@ pub unsafe extern "C" fn pb_test_managed(given: *const c_char) -> *mut c_char {
     out(json!({ "ok": true }))
 }
 
+/// The network recorder (net/recorder.rs), for the app's tests (the
+/// test-hooks feature, never a release): `on` starts one that refuses every
+/// lookup and connection the core's clients would make, if none is on;
+/// `{ok, contacts}` answers what it has written down so far, each
+/// `{purpose, step, host, port}`. Off, it answers what it wrote down, and
+/// stops.
+#[cfg(feature = "test-hooks")]
+#[no_mangle]
+pub extern "C" fn pb_test_network(on: bool) -> *mut c_char {
+    use crate::net::recorder::{Mode, Recorder};
+    static RECORDING: Mutex<Option<Recorder>> = Mutex::new(None);
+    let mut recording = RECORDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if on && recording.is_none() {
+        *recording = Some(Recorder::start(Mode::Refuse));
+    }
+    let contacts: Vec<Value> = recording
+        .as_ref()
+        .map(Recorder::contacts)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            json!({
+                "purpose": format!("{:?}", c.purpose),
+                "step": format!("{:?}", c.step),
+                "host": c.host,
+                "port": c.port,
+            })
+        })
+        .collect();
+    if !on {
+        *recording = None;
+    }
+    out(json!({ "ok": true, "contacts": contacts }))
+}
+
 // A local vault's life (DESIGN.md in the meta repo, "A local vault in the
 // core (piece 4)", "The bridge"): its master password crosses as bytes and a
 // length, never as text, so it's never cut at a zero byte or changed where
-// it isn't UTF-8 before the core puts it in NFC. The app's Dart calls none
-// of these before piece 7.
+// it isn't UTF-8 before the core puts it in NFC. The app calls these from
+// piece 7 (app/lib/local_vault.dart).
 
 /// Makes a local vault named `name`, under a new master password (checked
 /// as the design says, in NFC: broken text, a character PassBundle doesn't
@@ -5978,6 +6111,62 @@ pub unsafe extern "C" fn pb_local_make(
         Ok(id) => json!({ "ok": true, "id": id }),
         Err(e) => local_failed(e),
     })
+}
+
+/// Whether a new vault's master password can be set, and the second one
+/// typed is the same, without making a vault (DESIGN.md in the meta repo,
+/// "The screens (piece 7)"): the checks `pb_local_make` makes, by the same
+/// function, in NFC, then the two compared in NFC. `{ok}`, or the first
+/// problem's words with the field it's about (`field`: "password" or
+/// "again"). Both cross as bytes and a length; nothing is kept.
+///
+/// # Safety
+/// `password` and `again` are each null or point to `len` and `again_len`
+/// readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_check_password(
+    password: *const u8,
+    len: usize,
+    again: *const u8,
+    again_len: usize,
+) -> *mut c_char {
+    let password = password_bytes(password, len);
+    let again = password_bytes(again, again_len);
+    out(match LocalVault::check_new_password(&password, &again) {
+        Ok(()) => json!({ "ok": true }),
+        Err((why, field)) => {
+            let mut answer = local_failed(why);
+            answer["field"] = json!(field);
+            answer
+        }
+    })
+}
+
+/// A master password to suggest for a new vault: six random words from the
+/// generator's list, which `pb_local_check_password` takes. `{ok,
+/// password}`. Nothing is kept.
+#[no_mangle]
+pub extern "C" fn pb_local_suggest() -> *mut c_char {
+    let suggested = crate::local::suggest();
+    out(json!({ "ok": true, "password": suggested.as_str() }))
+}
+
+/// Deletes a local vault without its master password, for someone who has
+/// forgotten it, once its name (as `pb_accounts` gives it, "On this device"
+/// for none) and the word "delete" are typed, white space at either end and
+/// case not counting: `{ok}`, or the words to show. It can't be undone.
+///
+/// # Safety
+/// Every pointer is null or a NUL-terminated UTF-8 string, valid for the
+/// call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_delete_forgotten(
+    id: *const c_char,
+    name: *const c_char,
+    word: *const c_char,
+) -> *mut c_char {
+    let (id, name, word) = (text(id), text(name), text(word));
+    with_accounts_waiting(|accounts| local_done(accounts.delete_local_forgotten(&id, &name, &word)))
 }
 
 /// Opens a local vault with its master password, however its characters

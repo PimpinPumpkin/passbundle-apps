@@ -80,7 +80,9 @@ class SiteIcons {
   /// A host's icon, or null: asked of the core four at a time, of [account]'s
   /// server (the account shown's when null).
   Future<ui.Image?> of(String host, [String? account]) {
-    if (!on) return Future.value(null);
+    // A local vault's items show their letter: nothing is asked about its
+    // sites, of anyone (DESIGN.md in the meta repo, choice 8).
+    if (!on || Core.isLocal(account)) return Future.value(null);
     final key = _key(host, account);
     if (_known.containsKey(key)) return Future.value(_known[key]);
     final waiting = _waiting[key];

@@ -1,0 +1,57 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+6 0 obj
+<< /Length 749 >>
+stream
+BT /F2 24 Tf 72 708 Td (PassBundle) Tj ET
+BT /F1 14 Tf 72 682 Td (Your vault on this device) Tj ET
+BT /F1 11 Tf 72 648 Td (Fill this in by hand. PassBundle writes nothing on it.) Tj ET
+BT /F1 11 Tf 72 632 Td (Nobody can reset your master password or open your vault without it,) Tj ET
+BT /F1 11 Tf 72 616 Td (including PassBundle.) Tj ET
+BT /F2 11 Tf 72 578 Td (What the vault is called) Tj ET
+BT /F2 11 Tf 72 514 Td (Its master password) Tj ET
+BT /F2 11 Tf 72 420 Td (Where the backups are) Tj ET
+BT /F2 11 Tf 72 326 Td (Date) Tj ET
+BT /F1 11 Tf 72 262 Td (Keep this sheet as you'd keep your passport.) Tj ET
+0.4 w 0.55 G
+72 548 m 540 548 l S
+72 484 m 540 484 l S
+72 454 m 540 454 l S
+72 390 m 540 390 l S
+72 360 m 540 360 l S
+72 296 m 540 296 l S
+endstream
+endobj
+7 0 obj
+<< /Title (PassBundle sheet) /Producer (tools/make-sheet.py) >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000121 00000 n 
+0000000257 00000 n 
+0000000354 00000 n 
+0000000456 00000 n 
+0000001255 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R /Info 7 0 R >>
+startxref
+1334
+%%EOF

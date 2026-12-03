@@ -2,7 +2,10 @@
 // device, and use it, with the look every platform shares. It locks by itself
 // as chosen in Settings (docs/core.md, "Locking by itself"). Several accounts
 // can be signed in side by side (accounts.dart), each locking on its own; the
-// screens show one at a time. In a build with
+// screens show one at a time. Vaults that stay on this device sit beside them
+// (local_vault.dart), and a first start, with nothing here, opens on a screen
+// that sends nothing until someone picks Sign in, Create account, or Use
+// PassBundle without an account. In a build with
 // test hooks (core.dart, testHooks; never a release), PB_MEASURE=1 unlocks by
 // itself (with PB_MEASURE_PASSWORD) and reports timings (tools/measure.sh).
 import 'dart:async';
@@ -15,6 +18,7 @@ import 'package:flutter/services.dart';
 import 'accounts.dart';
 import 'closed_reminders.dart';
 import 'core.dart';
+import 'local_vault.dart';
 import 'push.dart';
 import 'sign_in.dart';
 import 'theme.dart';
@@ -80,8 +84,9 @@ Future<void> main(List<String> args) async {
     Core.startAgent();
   }
   // A newer release, at most once a day; the vault says so quietly. Not
-  // while measuring (tools/measure.sh), which stays offline.
-  if (!measuring) checkForUpdatesOnStart();
+  // while measuring (tools/measure.sh), which stays offline, and not at a
+  // first start, whose first screen sends nothing (local_vault.dart).
+  if (!measuring) checkOnStart(Core().accounts());
   // On Windows and Linux, an update waiting for this version to start hears
   // it did, once it's drawn (updates.dart).
   SchedulerBinding.instance.addPostFrameCallback((_) => updateStarted());
@@ -119,6 +124,19 @@ class _PassBundleAppState extends State<PassBundleApp> {
 
   /// Adding another account: the sign-in screen, and back to the one shown.
   bool adding = false;
+
+  /// On a first start (local_vault.dart): "Sign in" or "Create account"
+  /// picked on the first screen, and which; the sign-in screen opens then.
+  bool started = false;
+  bool startCreating = false;
+
+  /// Making a vault that stays on this device: from the first screen, or
+  /// the account menu's "New vault on this device".
+  bool makingVault = false;
+
+  /// Whether this device allows a vault that's only on it now, and why
+  /// not (`Core.localVaultsAllowed`): read with the accounts.
+  Map<String, dynamic>? localAllowed;
 
   /// What the vault opens to show, when the screens switched to its account
   /// to show it (an item picked in "All accounts", say), and for which
@@ -169,6 +187,7 @@ class _PassBundleAppState extends State<PassBundleApp> {
     accounts = core.accounts();
     Core.account = accounts['active'] as String? ?? '';
     state = core.state();
+    if (localVaultsHere) localAllowed = core.localVaultsAllowed();
     // Opened unlocked (Android's autofill unlocked it in this process): no
     // prompt waits for a later lock.
     if (state['state'] != 'locked') biometricAsksTaken = biometricAsks;
@@ -203,11 +222,13 @@ class _PassBundleAppState extends State<PassBundleApp> {
     (a) => (a as Map)['state'] == 'unlocked',
   );
 
-  /// The accounts and their states, to tell whether anything changed.
+  /// The accounts and their states, to tell whether anything changed: a
+  /// local vault's being read-only too, which an administrator can change
+  /// while the app runs.
   static String seen(Map<String, dynamic> accounts) => [
     accounts['active'],
     for (final a in (accounts['accounts'] as List? ?? const []))
-      '${(a as Map)['id']} ${a['state']}',
+      '${(a as Map)['id']} ${a['state']} ${a['readOnly']}',
   ].join(',');
 
   @override
@@ -227,6 +248,7 @@ class _PassBundleAppState extends State<PassBundleApp> {
       // The one the core shows, unless another is being added.
       if (!adding) Core.account = accounts['active'] as String? ?? '';
       state = core.state();
+      if (localVaultsHere) localAllowed = core.localVaultsAllowed();
       signingInAgain = false;
       this.withPassword = withPassword;
       // Shown unlocked (or signed out): an ask from before is done with.
@@ -245,7 +267,11 @@ class _PassBundleAppState extends State<PassBundleApp> {
   /// Android's push for sign-in requests while closed (push.dart): which
   /// accounts are signed in and unlocked, when that changes.
   void tellPush() {
-    final all = (accounts['accounts'] as List? ?? const []).cast<Map>();
+    // Accounts only: a local vault is never handed to push.
+    final all = [
+      for (final a in (accounts['accounts'] as List? ?? const []).cast<Map>())
+        if (a['local'] != true) a,
+    ];
     unawaited(
       syncPush(
         signedIn: [for (final a in all) a['id'] as String],
@@ -296,9 +322,42 @@ class _PassBundleAppState extends State<PassBundleApp> {
     refresh();
   }
 
+  /// "Sign in" or "Create account" on the first screen: the sign-in screen,
+  /// and the update check the start would have made (local_vault.dart).
+  void pickAccounts({required bool creating}) {
+    setState(() {
+      started = true;
+      startCreating = creating;
+    });
+    if (!measuring) unawaited(checkForUpdatesOnStart());
+  }
+
+  /// Back to the first screen from the sign-in screen it opened.
+  void backToFirstScreen() => setState(() {
+    started = false;
+    startCreating = false;
+  });
+
+  /// The account menu's "New vault on this device", and the first screen's
+  /// "Use PassBundle without an account".
+  void newVault() => setState(() => makingVault = true);
+
+  /// Deletes the local vault shown, once the person says so (with its
+  /// master password, or its name and "delete"); the next account or vault
+  /// shows, or the first screen.
+  Future<void> deleteVault(BuildContext context) async {
+    final deleted = await askToDeleteVault(
+      context,
+      id: Core.account,
+      name: vaultName(state['name'] as String?),
+    );
+    if (deleted && mounted) refresh();
+  }
+
   /// Signs out of the account shown, once the person says so; the next one
-  /// shows, or the sign-in screen.
+  /// shows, or the sign-in screen. A local vault shown is deleted instead.
   Future<void> signOut(BuildContext context) async {
+    if (Core.isLocal()) return deleteVault(context);
     final status = await Core.biometricStatus();
     if (!context.mounted) return;
     final several = (accounts['accounts'] as List? ?? const []).length > 1;
@@ -385,6 +444,8 @@ class _PassBundleAppState extends State<PassBundleApp> {
   Widget build(BuildContext context) {
     final server = state['server'] as String?;
     final email = state['email'] as String?;
+    final local = state['local'] == true;
+    final allowed = localAllowed;
     final menu = AccountsMenu.from(
       accounts,
       onSwitch: switchTo,
@@ -393,10 +454,30 @@ class _PassBundleAppState extends State<PassBundleApp> {
         final context = shownContext;
         if (context != null) signOut(context);
       },
+      onNewVault: localVaultsHere ? newVault : null,
+      newVaultWords: allowed == null || allowed['allowed'] == true
+          ? null
+          : allowed['words'] as String?,
     );
+    // Nothing here, and nothing ever signed in to here: the first screen,
+    // which sends nothing until someone picks.
+    final firstScreen =
+        !adding &&
+        !local &&
+        state['state'] == 'signedOut' &&
+        isFirstStart(accounts);
     final Widget home;
     var vault = false;
-    if (adding) {
+    if (makingVault) {
+      home = MakeVaultScreen(
+        taken: {for (final a in menu.accounts) a.tone},
+        onMade: () {
+          makingVault = false;
+          refresh();
+        },
+        onCancel: () => setState(() => makingVault = false),
+      );
+    } else if (adding) {
       home = SignInScreen(
         adding: true,
         onSignedIn: () {
@@ -405,12 +486,41 @@ class _PassBundleAppState extends State<PassBundleApp> {
         },
         onCancel: cancelSigningIn,
       );
+    } else if (firstScreen && !started && !signingInAgain) {
+      home = FirstScreen(
+        onSignIn: () => pickAccounts(creating: false),
+        onCreate: () => pickAccounts(creating: true),
+        onLocal: newVault,
+      );
     } else if (state['state'] == 'signedOut' || signingInAgain) {
+      final fromFirst = firstScreen && !signingInAgain;
       home = SignInScreen(
         server: server,
         email: email,
+        creating: fromFirst && startCreating,
+        backLabel: fromFirst ? 'Back' : null,
         onSignedIn: () => refresh(withPassword: true),
-        onCancel: signingInAgain ? cancelSigningIn : null,
+        onCancel: signingInAgain
+            ? cancelSigningIn
+            : fromFirst
+            ? backToFirstScreen
+            : null,
+      );
+    } else if (local && state['state'] == 'locked') {
+      home = LocalUnlockScreen(
+        name: vaultName(state['name'] as String?),
+        readOnlyWords: state['readOnlyWords'] as String?,
+        menu: menu,
+        onUnlocked: () {
+          if (measuring) {
+            report('unlocked 0 ms, ${core.list('').length} items');
+          }
+          refresh(withPassword: true);
+        },
+        onDelete: () {
+          final context = shownContext;
+          if (context != null) deleteVault(context);
+        },
       );
     } else if (state['state'] == 'locked') {
       home = UnlockScreen(
@@ -437,8 +547,10 @@ class _PassBundleAppState extends State<PassBundleApp> {
       home = VaultScreen(
         key: ValueKey('vault ${Core.account}'),
         core: core,
-        email: email!,
+        email: local ? vaultName(state['name'] as String?) : email!,
         server: server,
+        local: local,
+        readOnlyWords: state['readOnlyWords'] as String?,
         menu: menu,
         mode: mode,
         onMode: (m) => setState(() => mode = m),
@@ -449,9 +561,10 @@ class _PassBundleAppState extends State<PassBundleApp> {
           refresh();
         },
         onSignInAgain: () => setState(() => signingInAgain = true),
-        // Measuring uses a sample vault with no server behind it.
-        syncOnOpen: !measuring,
-        offerBiometric: withPassword,
+        // Measuring uses a sample vault with no server behind it, and a
+        // local vault has none.
+        syncOnOpen: !measuring && !local,
+        offerBiometric: withPassword && !local,
         start: start,
         onOpenIn: openIn,
       );
@@ -472,7 +585,11 @@ class _PassBundleAppState extends State<PassBundleApp> {
     }
     // Each account's each state has its own: switching accounts closes
     // whatever was open over the one shown, as locking does.
-    screen = '${adding ? 'adding' : Core.account} ${state['state']}';
+    // Making a vault keeps its page while the vault it made shows behind
+    // it (the core shows a vault as it's made).
+    screen = makingVault
+        ? 'making'
+        : '${adding ? 'adding' : Core.account} ${state['state']}';
     final shown = pages.putIfAbsent(screen, WindowPages.new);
     if (screen != startScreen) start = null;
     return Listener(

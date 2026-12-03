@@ -41,6 +41,48 @@ typedef _FlagNative = Pointer<Utf8> Function(Bool);
 typedef _Flag = Pointer<Utf8> Function(bool);
 typedef _FinishNative = Pointer<Utf8> Function(Uint8, Pointer<Utf8>, Bool);
 typedef _Finish = Pointer<Utf8> Function(int, Pointer<Utf8>, bool);
+// A local vault's calls take its master password as bytes and a length
+// (core/src/ffi.rs, `pb_local_*`), never as text the core would cut or change.
+typedef _StrBytesNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Uint8>, UintPtr);
+typedef _StrBytes = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Uint8>, int);
+typedef _Str2BytesNative = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  UintPtr,
+);
+typedef _Str2Bytes = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  int,
+);
+typedef _Str3BytesNative = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  UintPtr,
+);
+typedef _Str3Bytes = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  int,
+);
+typedef _TwoBytesNative = Pointer<Utf8> Function(
+  Pointer<Uint8>,
+  UintPtr,
+  Pointer<Uint8>,
+  UintPtr,
+);
+typedef _TwoBytes = Pointer<Utf8> Function(
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+);
 
 /// A product build: `flutter build` in release mode, as the releases are.
 const product = bool.fromEnvironment('dart.vm.product');
@@ -181,6 +223,41 @@ class Core {
   late final _servers = _lib.lookupFunction<_Str0, _Str0>('pb_servers');
   late final _localAllowed = _lib.lookupFunction<_Str0, _Str0>(
     'pb_local_allowed',
+  );
+  late final _localMake = _lib.lookupFunction<_StrBytesNative, _StrBytes>(
+    'pb_local_make',
+  );
+  late final _localOpen = _lib.lookupFunction<_StrBytesNative, _StrBytes>(
+    'pb_local_open',
+  );
+  late final _localDelete = _lib.lookupFunction<_StrBytesNative, _StrBytes>(
+    'pb_local_delete',
+  );
+  late final _localDeleteForgotten = _lib.lookupFunction<_Str3, _Str3>(
+    'pb_local_delete_forgotten',
+  );
+  late final _localCheckPassword = _lib
+      .lookupFunction<_TwoBytesNative, _TwoBytes>('pb_local_check_password');
+  late final _localSuggest = _lib.lookupFunction<_Str0, _Str0>(
+    'pb_local_suggest',
+  );
+  late final _localConfirmMasterPassword = _lib
+      .lookupFunction<_Str2BytesNative, _Str2Bytes>(
+        'pb_local_confirm_master_password',
+      );
+  late final _localConfirmExport = _lib
+      .lookupFunction<_StrBytesNative, _StrBytes>('pb_local_confirm_export');
+  late final _localBulk = _lib.lookupFunction<_Str3BytesNative, _Str3Bytes>(
+    'pb_local_bulk',
+  );
+  late final _localBackupStatus = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_backup_status',
+  );
+  late final _testManaged = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_test_managed',
+  );
+  late final _testNetwork = _lib.lookupFunction<_FlagNative, _Flag>(
+    'pb_test_network',
   );
   late final _signIn = _lib.lookupFunction<_Str3, _Str3>('pb_sign_in');
   late final _checkServer = _lib.lookupFunction<_Str1, _Str1>(
@@ -418,6 +495,33 @@ class Core {
     }
   }
 
+  /// [texts] as UTF-8 bytes in memory of their own, each with its length,
+  /// for the calls that take a local vault's master password that way:
+  /// never cut at a zero byte or changed, and overwritten before they're
+  /// freed, as [_with] does. A lone half of a surrogate pair becomes
+  /// U+FFFD, which the core refuses as broken text.
+  T _withBytes<T>(
+    List<String> texts,
+    T Function(List<(Pointer<Uint8>, int)>) call,
+  ) {
+    final made = <(Pointer<Uint8>, int)>[];
+    try {
+      for (final text in texts) {
+        final bytes = utf8.encode(text);
+        final copy = malloc<Uint8>(bytes.isEmpty ? 1 : bytes.length);
+        copy.asTypedList(bytes.length).setAll(0, bytes);
+        bytes.fillRange(0, bytes.length, 0);
+        made.add((copy, bytes.length));
+      }
+      return call(made);
+    } finally {
+      for (final (copy, length) in made) {
+        copy.asTypedList(length).fillRange(0, length, 0);
+        malloc.free(copy);
+      }
+    }
+  }
+
   T _with<T>(List<String> args, T Function(List<Pointer<Utf8>>) call) {
     final pointers = [for (final a in args) a.toNativeUtf8()];
     try {
@@ -448,8 +552,31 @@ class Core {
 
   /// The account the screens show, by its id on this device: every call
   /// about an account is for this one, as it is when the call is made. Empty
-  /// while none is signed in, or one is being added.
+  /// while none is signed in, or one is being added. A local vault's id
+  /// when the screens show one ([locals]).
   static String account = '';
+
+  /// The ids here that are local vaults' (DESIGN.md in the meta repo, "The
+  /// screens (piece 7)"), as the core last listed them (`local: true` in
+  /// [accounts]): what a call about one of them sends as bytes, and what
+  /// the screens show differently.
+  static final locals = <String>{};
+
+  /// Whether [id] (the one shown, without one) is a local vault's.
+  static bool isLocal([String? id]) => locals.contains(id ?? account);
+
+  /// Keeps [locals] as an answer listing the accounts says, and answers it.
+  static T _listed<T>(T answer) {
+    if (answer is Map && answer['accounts'] is List) {
+      locals
+        ..clear()
+        ..addAll([
+          for (final a in answer['accounts'] as List)
+            if (a is Map && a['local'] == true) a['id'] as String,
+        ]);
+    }
+    return answer;
+  }
 
   String version() => _answer(_version()) as String;
 
@@ -482,9 +609,10 @@ class Core {
   /// account shown last ([accounts]).
   Map<String, dynamic> openAt(String dir, {bool memorySecrets = true}) {
     folder = dir;
-    final opened =
-        _with([dir], (p) => _answer(_openAt(p[0], memorySecrets)))
-            as Map<String, dynamic>;
+    final opened = _listed(
+      _with([dir], (p) => _answer(_openAt(p[0], memorySecrets)))
+          as Map<String, dynamic>,
+    );
     account = opened['active'] as String? ?? '';
     return opened;
   }
@@ -495,13 +623,13 @@ class Core {
   /// last signed in to or out of); with the state of the active one
   /// (`state`, `server`, `email`).
   Map<String, dynamic> accounts() =>
-      _answer(_accounts()) as Map<String, dynamic>;
+      _listed(_answer(_accounts()) as Map<String, dynamic>);
 
   /// The screens show this account now; the one they showed stays as it
   /// is. Answers as [accounts].
   Answer switchTo(String id) {
     final answer = Answer(
-      _with([id], (p) => _answer(_switch(p[0]))) as Map<String, dynamic>,
+      _listed(_with([id], (p) => _answer(_switch(p[0]))) as Map<String, dynamic>),
     );
     if (answer.body['active'] is String) {
       account = answer.body['active'] as String;
@@ -514,11 +642,13 @@ class Core {
   /// `tones` (null keeps its color). Kept on this device only. Answers as
   /// [accounts], or the words to show.
   Answer setAccountLabel(String name, String? tone, [String? id]) => Answer(
-    _with([
-          id ?? account,
-          jsonEncode({'name': name, 'tone': tone}),
-        ], (p) => _answer(_setAccountLabel(p[0], p[1])))
-        as Map<String, dynamic>,
+    _listed(
+      _with([
+            id ?? account,
+            jsonEncode({'name': name, 'tone': tone}),
+          ], (p) => _answer(_setAccountLabel(p[0], p[1])))
+          as Map<String, dynamic>,
+    ),
   );
 
   /// What a search finds in every unlocked account (the "All accounts"
@@ -530,7 +660,7 @@ class Core {
   /// Gives up a sign-in waiting for its second step, and the account being
   /// added. Answers as [accounts].
   Map<String, dynamic> cancelSignIn() =>
-      _answer(_cancelSignIn()) as Map<String, dynamic>;
+      _listed(_answer(_cancelSignIn()) as Map<String, dynamic>);
 
   /// The folder the vault is kept in, once opened on one: where the app keeps
   /// the little it remembers itself (unlock_offer.dart).
@@ -571,6 +701,108 @@ class Core {
   /// never from Dart. The screens use it from piece 7.
   Map<String, dynamic> localVaultsAllowed() =>
       _answer(_localAllowed()) as Map<String, dynamic>;
+
+  // A local vault (DESIGN.md in the meta repo, "The screens (piece 7)";
+  // local_vault.dart): its master password crosses as UTF-8 bytes and a
+  // length ([_withBytes]), and the core checks it, in NFC.
+
+  /// Whether [password] can be a new vault's master password, and [again]
+  /// is the same: the core's checks for making one, without making one.
+  /// ok, or the first problem's words, with `field` ("password" or
+  /// "again").
+  Answer localCheckPassword(String password, String again) => Answer(
+    _withBytes(
+          [password, again],
+          (b) => _answer(_localCheckPassword(b[0].$1, b[0].$2, b[1].$1, b[1].$2)),
+        )
+        as Map<String, dynamic>,
+  );
+
+  /// Six random words for a new vault's master password, which
+  /// [localCheckPassword] takes.
+  String localSuggest() =>
+      (_answer(_localSuggest()) as Map<String, dynamic>)['password'] as String;
+
+  /// Makes a local vault named [name] ("" for "On this device") with the
+  /// master password [password]: `{ok, id}`, and it's open, and the one the
+  /// screens show ([account]).
+  static Future<Answer> localMake(String name, String password) async {
+    final answer = await _background(
+      (c, _) => c._with(
+        [name],
+        (p) => c._withBytes(
+          [password],
+          (b) => c._answer(c._localMake(p[0], b[0].$1, b[0].$2)),
+        ),
+      ),
+    );
+    if (answer.ok && answer.body['id'] is String) {
+      account = answer.body['id'] as String;
+      locals.add(account);
+    }
+    return answer;
+  }
+
+  /// Opens the local vault shown with its master password: ok, or the
+  /// core's words (`tries` wrong ones in a row).
+  static Future<Answer> localOpen(String password) => _background(
+    (c, a) => c._with(
+      [a],
+      (p) => c._withBytes(
+        [password],
+        (b) => c._answer(c._localOpen(p[0], b[0].$1, b[0].$2)),
+      ),
+    ),
+  );
+
+  /// Deletes the local vault [id] with its master password, for good.
+  static Future<Answer> localDelete(String id, String password) =>
+      _background(
+        (c, _) => c._with(
+          [id],
+          (p) => c._withBytes(
+            [password],
+            (b) => c._answer(c._localDelete(p[0], b[0].$1, b[0].$2)),
+          ),
+        ),
+      );
+
+  /// Deletes the local vault [id] without its master password, for someone
+  /// who forgot it: only with its [name] and [word] ("delete") typed, which
+  /// the core checks.
+  static Future<Answer> localDeleteForgotten(
+    String id,
+    String name,
+    String word,
+  ) => _background(
+    (c, _) => c._with([
+      id,
+      name,
+      word,
+    ], (p) => c._answer(c._localDeleteForgotten(p[0], p[1], p[2]))),
+  );
+
+  /// When the local vault [id] was last backed up on this device
+  /// (`lastBackup`, milliseconds since 1970, or null).
+  Map<String, dynamic> localBackupStatus(String id) =>
+      _with([id], (p) => _answer(_localBackupStatus(p[0])))
+          as Map<String, dynamic>;
+
+  /// For tests (the core's test hooks): the managed values read in place
+  /// of this computer's (`{ServerUrl, OrgKeyFingerprint, LocalVaults}`, or
+  /// `{notRead: true}` for a phone before its own code handed them on), or
+  /// null for the computer's own again.
+  @visibleForTesting
+  void testManaged(Map<String, dynamic>? given) =>
+      _with([jsonEncode(given)], (p) => _answer(_testManaged(p[0])));
+
+  /// For tests (the core's test hooks): the network recorder, refusing
+  /// every lookup and connection the core's clients would make while it's
+  /// [on]; what it wrote down (`contacts`), and off, it stops.
+  @visibleForTesting
+  List<Map<String, dynamic>> testNetwork(bool on) =>
+      (((_answer(_testNetwork(on)) as Map)['contacts'] as List?) ?? const [])
+          .cast<Map<String, dynamic>>();
 
   /// The account's "signedOut", "locked", or "unlocked", with "server" and
   /// "email"; for none, "signedOut" with the server and email last signed
@@ -989,13 +1221,25 @@ class Core {
   /// The master password, for an item that asks for it again (docs/core.md,
   /// "Asking for the master password again"): then its secrets may be used.
   static Future<Answer> confirmMasterPassword(String id, String password) =>
-      _background(
-        (c, a) => c._with([
-          a,
-          id,
-          password,
-        ], (p) => c._answer(c._confirmMasterPassword(p[0], p[1], p[2]))),
-      );
+      isLocal()
+      ? _background(
+          (c, a) => c._with(
+            [a, id],
+            (p) => c._withBytes(
+              [password],
+              (b) => c._answer(
+                c._localConfirmMasterPassword(p[0], p[1], b[0].$1, b[0].$2),
+              ),
+            ),
+          ),
+        )
+      : _background(
+          (c, a) => c._with([
+            a,
+            id,
+            password,
+          ], (p) => c._answer(c._confirmMasterPassword(p[0], p[1], p[2]))),
+        );
 
   /// Brings the account up to date from its server: with `twoStepNudge`,
   /// which nudge about two-step login its vault shows ("setUp",
@@ -1012,8 +1256,11 @@ class Core {
   /// configuration (`org_key_fingerprint`), which only the app's Kotlin or
   /// Swift can read, handed on as it is; on a computer the core reads its
   /// own and ignores this. Nothing is shown.
-  static Future<void> recoveryAtUnlock(String id) async =>
-      _recoveryAtUnlockWith(id, await _managedOrgKey());
+  static Future<void> recoveryAtUnlock(String id) async {
+    // A local vault has no organization to enroll in.
+    if (isLocal(id)) return;
+    await _recoveryAtUnlockWith(id, await _managedOrgKey());
+  }
 
   /// On a phone, the organization key fingerprint the MDM set, as it is;
   /// '' for none, and on a computer.
@@ -1132,9 +1379,14 @@ class Core {
 
   /// Saves the generator's settings to the server, so they're the same on
   /// the person's other devices (core/src/synced_settings.rs).
-  static Future<Answer> syncSettings() => _background(
-    (c, a) => c._with([a], (p) => c._answer(c._syncSettings(p[0]))),
-  );
+  static Future<Answer> syncSettings() async {
+    // A local vault's choices are its own, kept with it: there's no server
+    // to save them to.
+    if (isLocal()) return Answer({'ok': true});
+    return _background(
+      (c, a) => c._with([a], (p) => c._answer(c._syncSettings(p[0]))),
+    );
+  }
 
   /// Saves an item from the editor: `id` (the new one's, for a new item),
   /// and `synced`, false when the sync after saving didn't come through
@@ -1417,6 +1669,18 @@ class Core {
     String? forAccount,
   }) {
     final asked = forAccount;
+    // A local vault's master password goes as bytes, with the action.
+    if (password.isNotEmpty && isLocal(asked)) {
+      return _background(
+        (c, a) => c._with(
+          [asked ?? a, jsonEncode(ids), jsonEncode(action)],
+          (p) => c._withBytes(
+            [password],
+            (b) => c._answer(c._localBulk(p[0], p[1], p[2], b[0].$1, b[0].$2)),
+          ),
+        ),
+      );
+    }
     return _background(
       (c, a) => c._with([
         asked ?? a,
@@ -1478,9 +1742,10 @@ class Core {
   /// as they are. Answers as [accounts]; the screens show the first of the
   /// others, if any.
   Map<String, dynamic> signOut([String? id]) {
-    final answer =
-        _with([id ?? account], (p) => _answer(_signOut(p[0])))
-            as Map<String, dynamic>;
+    final answer = _listed(
+      _with([id ?? account], (p) => _answer(_signOut(p[0])))
+          as Map<String, dynamic>,
+    );
     account = answer['active'] as String? ?? '';
     return answer;
   }
@@ -1515,7 +1780,8 @@ class Core {
   /// one locked just now, and `unlocked` whether any still is; with the
   /// accounts as they are now, as [accounts] (`busy` while a slow call has
   /// the core).
-  Map<String, dynamic> tick() => _answer(_tick()) as Map<String, dynamic>;
+  Map<String, dynamic> tick() =>
+      _listed(_answer(_tick()) as Map<String, dynamic>);
 
   /// The app left the screen: each account locks if its person chose
   /// "Immediately" (phones), or its policy says so. `locked` says whether one did.
@@ -1543,6 +1809,9 @@ class Core {
   /// another's.
   static Future<Uint8List?> icon(String host, [String? id]) async {
     final asked = id;
+    // A local vault's items show their letter: nothing is asked of anyone
+    // about its sites (choice 8).
+    if (isLocal(asked)) return null;
     final answer = await _background(
       (c, a) => c._with([
         asked ?? a,
@@ -1848,12 +2117,22 @@ class Core {
 
   /// The master password, to export: good for one export within ten
   /// minutes. Never a PIN or biometrics.
-  static Future<Answer> confirmExport(String password) => _background(
-    (c, a) => c._with([
-      a,
-      password,
-    ], (p) => c._answer(c._confirmExport(p[0], p[1]))),
-  );
+  static Future<Answer> confirmExport(String password) => isLocal()
+      ? _background(
+          (c, a) => c._with(
+            [a],
+            (p) => c._withBytes(
+              [password],
+              (b) => c._answer(c._localConfirmExport(p[0], b[0].$1, b[0].$2)),
+            ),
+          ),
+        )
+      : _background(
+          (c, a) => c._with([
+            a,
+            password,
+          ], (p) => c._answer(c._confirmExport(p[0], p[1]))),
+        );
 
   /// Writes the export, [format] "json", "csv", or "encrypted_json" (with
   /// [filePassword]), at [path], once [confirmExport] took the master

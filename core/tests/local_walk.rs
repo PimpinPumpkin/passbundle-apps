@@ -349,8 +349,8 @@ fn every_call_on(on: &On, walked: &mut Walked) {
         // The master password as text.
         put("pb_unlock", pb_unlock(id, typed.as_ptr()));
 
-        // Later pieces': the account menu, the PIN and biometrics, import,
-        // and attachments.
+        // The account menu (piece 7), then later pieces': the PIN and
+        // biometrics, import, and attachments.
         put("pb_switch", pb_switch(id));
         let label = c(r#"{"name": "Walk"}"#);
         put(
@@ -440,7 +440,7 @@ fn every_call_on(on: &On, walked: &mut Walked) {
 
 /// The calls that aren't about a vault, and why: the walk doesn't make
 /// them.
-const NOT_ABOUT_A_VAULT: [(&str, &str); 58] = [
+const NOT_ABOUT_A_VAULT: [(&str, &str); 59] = [
     ("pb_sign_in", "signing in to an account"),
     ("pb_sign_up", "making an account"),
     ("pb_finish_sign_in", "signing in: two-step login"),
@@ -523,6 +523,10 @@ const NOT_ABOUT_A_VAULT: [(&str, &str); 58] = [
     ("pb_test_browsers", "a test hook"),
     ("pb_test_browsers_read", "a test hook"),
     ("pb_test_managed", "a test hook"),
+    (
+        "pb_test_network",
+        "a test hook: the recorder, for the app's tests",
+    ),
 ];
 
 /// Built only for a phone, or another computer: what each does with a
@@ -700,6 +704,11 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             (json!(false), json!(false)),
             "{shown}"
         );
+        // It says the app can't edit that kind yet (piece 7).
+        assert_eq!(
+            shown["cantEditKind"], "PassBundle can't edit this kind of item yet.",
+            "{shown}"
+        );
         assert_eq!(answer(pb_lock(found.as_ptr()))["state"], "locked");
         // Made, locked, and opened, the password typed one way, then the other.
         let name = c("Walk");
@@ -710,6 +719,36 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         id = made["id"].as_str().unwrap().to_owned();
         let vault = c(&id);
         assert_eq!(answer(pb_state(vault.as_ptr()))["state"], "unlocked");
+        // The checks making one makes, without making one (piece 7): typed
+        // composed and again decomposed is the same; too short, and two
+        // that aren't the same, each said with its field; and what's
+        // suggested passes.
+        let (again, again_len) = bytes(DECOMPOSED);
+        walked.put(
+            "pb_local_check_password",
+            answer(pb_local_check_password(password, len, again, again_len)),
+        );
+        let (short, short_len) = bytes("Zr4#p");
+        walked.put(
+            "pb_local_check_password short",
+            answer(pb_local_check_password(short, short_len, short, short_len)),
+        );
+        let (other, other_len) = bytes(NEW_PASSWORD);
+        walked.put(
+            "pb_local_check_password not the same",
+            answer(pb_local_check_password(password, len, other, other_len)),
+        );
+        walked.put("pb_local_suggest", answer(pb_local_suggest()));
+        let suggested = walked.get("pb_local_suggest")["password"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (s, s_len) = bytes(&suggested);
+        assert_eq!(
+            answer(pb_local_check_password(s, s_len, s, s_len))["ok"],
+            true,
+            "{suggested}"
+        );
         walked.put("pb_lock", answer(pb_lock(vault.as_ptr())));
         assert_eq!(walked.get("pb_lock")["state"], "locked");
         assert_eq!(walked.get("pb_lock")["local"], true);
@@ -932,6 +971,29 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             "pb_local_restore as its own",
             answer(pb_local_restore(none.as_ptr())),
         );
+        // Deleted without its master password (piece 7): only with its
+        // name ("On this device": restoring lists no name) and "delete".
+        let own = c(walked.get("pb_local_restore as its own")["id"]
+            .as_str()
+            .unwrap());
+        let (name, word) = (c("On this device"), c("remove"));
+        walked.put(
+            "pb_local_delete_forgotten wrong",
+            answer(pb_local_delete_forgotten(
+                own.as_ptr(),
+                name.as_ptr(),
+                word.as_ptr(),
+            )),
+        );
+        let word = c("delete");
+        walked.put(
+            "pb_local_delete_forgotten",
+            answer(pb_local_delete_forgotten(
+                own.as_ptr(),
+                name.as_ptr(),
+                word.as_ptr(),
+            )),
+        );
     }
 
     // Nothing was looked up or connected to, by any call.
@@ -982,9 +1044,46 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         "pb_local_restore_cancel",
         "pb_local_restore_open never seen",
         "pb_local_restore as its own",
+        "pb_local_check_password",
+        "pb_local_suggest",
+        "pb_local_delete_forgotten",
+        "pb_switch",
+        "pb_set_account_label",
     ] {
         assert_eq!(get(name)["ok"], true, "{name}: {}", get(name));
     }
+    // The checks without making a vault: each problem with its field.
+    let short = get("pb_local_check_password short");
+    assert_eq!(
+        (
+            short["error"].as_str(),
+            short["field"].as_str(),
+            short["local"].clone()
+        ),
+        (
+            Some("Use at least 12 characters."),
+            Some("password"),
+            json!(true)
+        )
+    );
+    let other = get("pb_local_check_password not the same");
+    assert_eq!(
+        (other["error"].as_str(), other["field"].as_str()),
+        (Some("The two master passwords don't match."), Some("again"))
+    );
+    // Six words between hyphens (a few of the list's words have one too).
+    assert!(
+        get("pb_local_suggest")["password"]
+            .as_str()
+            .unwrap()
+            .split('-')
+            .count()
+            >= 6
+    );
+    assert!(refused(
+        get("pb_local_delete_forgotten wrong"),
+        "Type the vault's name and the word delete, as shown, to delete it."
+    ));
     assert_eq!(
         get("pb_local_allowed"),
         &json!({ "ok": true, "allowed": true, "why": null })
@@ -1059,6 +1158,11 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     assert_eq!(get("pb_item")["hasTotp"], true);
     assert_eq!(get("pb_item")["editInWebVault"], false);
     assert_eq!(get("pb_item")["local"], true);
+    // No version history to show (its server keeps an account's), and no
+    // words about a kind it can edit.
+    assert_eq!(get("pb_item")["permissions"]["viewHistory"], false);
+    assert_eq!(get("pb_item")["cantEditKind"], Value::Null);
+    assert_eq!(get("pb_item")["readOnly"], Value::Null);
     assert_eq!(get("pb_item asks")["mayUse"], false);
     assert_eq!(
         get("pb_change_password_page")["url"],
@@ -1106,7 +1210,29 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     assert_eq!(get("pb_local_bulk")["done"], json!([item, asks]));
     assert_eq!(get("pb_local_new_password")["oldCopies"], 0);
     assert_eq!(get("pb_tick")["busy"], false);
-    assert_eq!(get("pb_accounts")["accounts"], json!([]));
+    // The account menu: the vault made, named and shown, then the one found
+    // as the app opened, which local.json doesn't list (piece 7).
+    let menu = get("pb_accounts");
+    assert_eq!(menu["active"], json!(id));
+    let listed = menu["accounts"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{menu}");
+    assert_eq!(
+        (
+            listed[0]["id"].clone(),
+            listed[0]["name"].clone(),
+            listed[0]["local"].clone()
+        ),
+        (json!(id), json!("Walk"), json!(true))
+    );
+    assert_eq!(
+        (listed[1]["id"].clone(), listed[1]["name"].clone()),
+        (json!(vectors_id), Value::Null)
+    );
+    assert!(listed
+        .iter()
+        .all(|v| v["readOnly"].is_null() && v["server"].is_null()));
+    assert_eq!(get("pb_switch")["active"], json!(id));
+    assert_eq!(get("pb_switch")["local"], true);
     assert_eq!(get("pb_list_all"), &json!([]));
     // Passkeys and All accounts are accounts' until pieces 7 and 9.
     assert_eq!(get("pb_passkeys")["signedOut"], true);
@@ -1147,8 +1273,6 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         ("pb_confirm_master_password", AS_TEXT),
         ("pb_confirm_export", AS_TEXT),
         ("pb_bulk with a password", AS_TEXT),
-        ("pb_switch", NOT_YET),
-        ("pb_set_account_label", NOT_YET),
         ("pb_pin_status", NOT_YET),
         ("pb_pin_set", NOT_YET),
         ("pb_pin_unlock", NOT_YET),
@@ -1275,15 +1399,28 @@ fn with_local_vaults_off_every_change_is_refused_the_rest_works_and_nothing_is_s
             "managed",
         ),
         (json!({ "LocalVaults": "Off" }), "off"),
+        (json!({ "notRead": true }), "notRead"),
     ] {
         let _off = Managed::give(given.clone());
         unsafe {
             let allowed = answer(pb_local_allowed());
+            let words = allowed["words"].as_str().unwrap_or_default().to_owned();
             assert_eq!(
                 allowed,
-                json!({ "ok": true, "allowed": false, "why": why }),
+                json!({ "ok": true, "allowed": false, "why": why, "words": words }),
                 "{given}"
             );
+            assert!(words.contains("only on this device"), "{given}: {words}");
+            // The vault here says it's read-only, with the words for one
+            // that's here, in its state, the account menu, and its items.
+            let state = answer(pb_state(vault.as_ptr()));
+            assert_eq!(state["readOnly"], why, "{given}");
+            let here = state["readOnlyWords"].as_str().unwrap();
+            assert!(
+                here.contains("You can still open it") || why == "notRead",
+                "{given}: {here}"
+            );
+            assert_eq!(answer(pb_accounts())["accounts"][0]["readOnly"], why);
             // Refused: making, restoring, and every change to the vault here.
             let mut refused: Vec<(&str, Value)> = Vec::new();
             let (password, len) = bytes(COMPOSED);
@@ -1411,6 +1548,16 @@ fn with_local_vaults_off_every_change_is_refused_the_rest_works_and_nothing_is_s
             assert_eq!(
                 answer(pb_local_open(vault.as_ptr(), password, len))["ok"],
                 true
+            );
+            let shown = answer(pb_item(vault.as_ptr(), item_c.as_ptr()));
+            assert_eq!(
+                (
+                    shown["readOnly"].clone(),
+                    shown["editable"].clone(),
+                    shown["permissions"]["delete"].clone()
+                ),
+                (json!(why), json!(false), json!(false)),
+                "{given}: {shown}"
             );
             let names: Vec<Value> = answer(pb_list(vault.as_ptr(), none.as_ptr()))
                 .as_array()

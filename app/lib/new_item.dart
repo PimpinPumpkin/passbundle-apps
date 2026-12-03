@@ -6,6 +6,7 @@
 // template's kind and fields, or a new template.
 import 'package:flutter/material.dart';
 
+import 'core.dart';
 import 'glyphs.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -311,7 +312,9 @@ class _NewItemPickerState extends State<NewItemPicker> {
                   ),
                 ),
               ),
-            if (elsewhere.isNotEmpty) ...[
+            // A local vault is in no web vault: these kinds aren't
+            // offered for one (the apps edit them with piece 16).
+            if (elsewhere.isNotEmpty && !Core.isLocal()) ...[
               const SectionHeading(
                 'In the web vault',
                 padding: EdgeInsets.fromLTRB(4, 18, 4, 4),

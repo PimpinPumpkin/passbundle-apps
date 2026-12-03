@@ -167,6 +167,26 @@ jobs:
         run: python3 tools/check-network-test.py
       - name: Nothing that isn't on the list (tools/check-network.toml), and nothing on it that isn't used
         run: python3 tools/check-network.py
+  local-vault-checks:
+    if: ${{ !inputs.ios_only }}
+    # A vault that stays on this device (the meta repo's DESIGN.md, "The
+    # screens (piece 7)"): the sheet the app comes with is exactly what
+    # tools/make-sheet.py writes, and the check that reads what strace saw
+    # the Linux app do (the App job's) fails on each thing it looks for.
+    name: The sheet, and the strace check's own tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The committed sheet is what tools/make-sheet.py writes, with its blank lines
+        run: python3 tools/check-sheet.py
+      - name: The strace check's own tests
+        run: python3 tools/check-strace-test.py
 
   vectors:
     # The test vectors in core/tests/vectors are copies of the meta repo's
@@ -331,8 +351,10 @@ jobs:
       - name: The core's tests, on the emulator
         timeout-minutes: 30
         run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" tools/android-core.sh test x86_64
-      - name: The app's tests, on the emulator (unlock, copying through Kotlin, locking, Android's certificate checks, signing in with the Keystore keeping the session, and biometric unlock)
-        timeout-minutes: 20
+      # Raised from 20 to 30 minutes for the two runs that make and use a
+      # vault that stays on the phone (December 2026).
+      - name: The app's tests, on the emulator (unlock, copying through Kotlin, locking, Android's certificate checks, signing in with the Keystore keeping the session, biometric unlock, and a vault that stays on the phone, with nothing sent)
+        timeout-minutes: 30
         run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" ANDROID_SERIAL=emulator-5554 PB_TEST_LOGCAT="$RUNNER_TEMP/logcat.txt" tools/android-app-test.sh
       - name: Filling another app's sign-in form through Android's autofill, and saving a new one
         timeout-minutes: 15
@@ -717,7 +739,7 @@ jobs:
           # xfwm4 (Xfce's window manager, with its compositor) and a D-Bus
           # session for it: the window tests' desktop, where the app draws
           # its own window top.
-          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config libgtk-3-dev libdbus-1-dev libssl-dev xvfb imagemagick xdotool x11-utils xfwm4 dbus
+          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config libgtk-3-dev libdbus-1-dev libssl-dev xvfb imagemagick xdotool x11-utils xfwm4 dbus strace
       - name: The agent's test build, for the app's unlock test
         working-directory: agent
         run: |
@@ -768,6 +790,25 @@ jobs:
         run: |
           export PB_TEST_AGENT="$GITHUB_WORKSPACE/agent/target/debug/passbundle-agent$( [ "$RUNNER_OS" = Windows ] && echo .exe)"
           PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}" $FLUTTER test --exclude-tags screenshots
+      # The first screen, making a vault that stays on this computer, using
+      # it, and deleting it, through the real app (a debug build of
+      # app/integration_test/local_vault_test.dart) under strace, following
+      # every process and thread: tools/check-strace.py fails on any connect
+      # or send from the app's own processes to an internet address, any name
+      # lookup, and any other connect not on its list with why (the meta
+      # repo's DESIGN.md, "Nothing on the network", step 6). The core has its
+      # test hooks here, so the test's network recorder records nothing too.
+      - name: A vault that stays on this computer, made and used through the real app under strace, reaches nothing but the local sockets tools/check-strace.py lists (Linux)
+        if: matrix.platform == 'linux'
+        timeout-minutes: 20
+        working-directory: app
+        run: |
+          Xvfb :95 -screen 0 1440x900x24 &
+          sleep 2
+          export DISPLAY=:95 PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}"
+          dbus-run-session -- strace -f --seccomp-bpf -e trace=%network,%process -o "$RUNNER_TEMP/strace.txt" \
+            $FLUTTER test integration_test/local_vault_test.dart -d linux --reporter expanded
+          python3 ../tools/check-strace.py "$RUNNER_TEMP/strace.txt"
       - name: Build, with its test hooks
         working-directory: app
         run: $FLUTTER build ${{ matrix.platform }} --release --dart-define=PB_TEST_HOOKS=true

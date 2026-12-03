@@ -9,9 +9,17 @@
 // label its items wherever they're listed beside other accounts': the "All
 // accounts" place, and Android's autofill and passkeys. The core keeps the
 // accounts apart (core/src/accounts.rs); this only draws, and asks.
+//
+// Vaults that stay on this device are in the menu too (DESIGN.md in the meta
+// repo, "Beside accounts", "The screens (piece 7)"; local_vault.dart): each
+// by its name and color, with "On this device only" where an account has its
+// email, "New vault on this device" under "Add account", and "Delete this
+// vault" where an account has "Sign out". Up to five accounts and vaults in
+// all.
 import 'package:flutter/material.dart';
 
 import 'core.dart';
+import 'local_vault.dart';
 import 'theme.dart';
 
 /// The colors an account can be shown in, by the core's names for them
@@ -42,13 +50,22 @@ class AccountEntry {
       server = json['server'] as String? ?? '',
       unlocked = json['state'] == 'unlocked',
       name = json['name'] as String?,
-      tone = json['tone'] as String? ?? 'sapphire';
+      tone = json['tone'] as String? ?? 'sapphire',
+      local = json['local'] == true,
+      readOnlyWords = json['readOnlyWords'] as String?;
 
   /// Its id on this device.
   final String id;
   final String email;
   final String server;
   final bool unlocked;
+
+  /// A vault that stays on this device, with no account or server.
+  final bool local;
+
+  /// Where local vaults aren't allowed here now: the words for this one,
+  /// which can't be changed (the core's).
+  final String? readOnlyWords;
 
   /// What the person calls it (Work, Personal), or null until they name it.
   final String? name;
@@ -59,8 +76,21 @@ class AccountEntry {
   /// Its server's name.
   String get host => Uri.tryParse(server)?.host ?? server;
 
-  /// What it's called: its name, else its email.
-  String get label => name ?? email;
+  /// What it's called: its name, else its email (a local vault's, "On this
+  /// device").
+  String get label => name ?? (local ? onThisDevice : email);
+
+  /// What the menu says under its name: its email or server, or for a
+  /// local vault, that it's on this device only; and whether it's locked.
+  String get line => [
+    if (local)
+      onThisDeviceOnly
+    else if (name != null)
+      email
+    else
+      host,
+    if (!unlocked) 'Locked',
+  ].join(' · ');
 
   /// Its color's jewel.
   Jewel get jewel => accountTones[tone] ?? ItemKind.login;
@@ -76,6 +106,8 @@ class AccountsMenu {
     required this.onSwitch,
     required this.onAdd,
     required this.onSignOut,
+    this.onNewVault,
+    this.newVaultWords,
   });
 
   /// From what the core answers (`Core.accounts`).
@@ -84,6 +116,8 @@ class AccountsMenu {
     required ValueChanged<String> onSwitch,
     required VoidCallback onAdd,
     required VoidCallback onSignOut,
+    VoidCallback? onNewVault,
+    String? newVaultWords,
   }) => AccountsMenu(
     accounts: [
       for (final a in (json['accounts'] as List? ?? const []))
@@ -94,6 +128,8 @@ class AccountsMenu {
     onSwitch: onSwitch,
     onAdd: onAdd,
     onSignOut: onSignOut,
+    onNewVault: onNewVault,
+    newVaultWords: newVaultWords,
   );
 
   final List<AccountEntry> accounts;
@@ -109,6 +145,14 @@ class AccountsMenu {
     return null;
   }
 
+  /// Making a vault that stays on this device (local_vault.dart), where
+  /// the app has them; null on the iPhone (piece 11).
+  final VoidCallback? onNewVault;
+
+  /// Where local vaults aren't allowed here, why, in the core's words:
+  /// "New vault on this device" is off, with them under it.
+  final String? newVaultWords;
+
   /// The ones unlocked now, the one shown first.
   List<AccountEntry> get unlocked => [
     for (final a in accounts)
@@ -122,20 +166,33 @@ class AccountsMenu {
   final ValueChanged<String> onSwitch;
   final VoidCallback onAdd;
 
-  /// Signs out of the one shown, once the person says so ([askToSignOut]).
+  /// Signs out of the one shown, once the person says so ([askToSignOut]);
+  /// for a local vault, deletes it, once the person says so
+  /// ([askToDeleteVault]).
   final VoidCallback onSignOut;
 
-  /// More than one is signed in.
+  /// More than one account or vault is here.
   bool get several => accounts.length > 1;
 
-  /// As many as may be: adding one waits for signing out of another.
+  /// More than one account is signed in: "All accounts" (a local vault's
+  /// items join it with the second half of piece 7).
+  bool get severalAccounts => accounts.where((a) => !a.local).length > 1;
+
+  /// As many as may be, accounts and local vaults together: adding one
+  /// waits for signing out of another, or deleting a vault.
   bool get full => accounts.length >= most;
 
-  String get fullNote => 'Up to $most accounts on this device';
+  String get fullNote => accounts.any((a) => a.local)
+      ? 'Up to $most accounts and vaults on this device'
+      : 'Up to $most accounts on this device';
+
+  /// The one shown is a local vault.
+  bool get shownIsLocal => entry(shown)?.local ?? false;
 
   /// What signing out says, naming the account it's for: the one shown, by
-  /// its name (Work), else its email.
+  /// its name (Work), else its email. A local vault is deleted instead.
   String get signOutLabel => switch (entry(shown)) {
+    final shown? when shown.local => 'Delete this vault',
     final shown? => 'Sign out of ${shown.label}',
     null => 'Sign out',
   };
@@ -156,6 +213,10 @@ class _Add extends _Choice {
   const _Add();
 }
 
+class _NewVault extends _Choice {
+  const _NewVault();
+}
+
 class _SignOut extends _Choice {
   const _SignOut();
 }
@@ -166,6 +227,8 @@ void _chosen(AccountsMenu menu, _Choice choice) {
       if (id != menu.shown) menu.onSwitch(id);
     case _Add():
       menu.onAdd();
+    case _NewVault():
+      menu.onNewVault?.call();
     case _SignOut():
       menu.onSignOut();
   }
@@ -226,10 +289,7 @@ class AccountMenuButton extends StatelessWidget {
                         ],
                       ),
                       Text(
-                        [
-                          if (a.name != null) a.email else a.host,
-                          if (!a.unlocked) 'Locked',
-                        ].join(' · '),
+                        a.line,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: c.muted, fontSize: 12),
@@ -257,15 +317,52 @@ class AccountMenuButton extends StatelessWidget {
             ],
           ),
         ),
+        // A vault that stays on this device: off, with why, where it isn't
+        // allowed; not at five, which "Add account" says.
+        if (menu.onNewVault != null && !menu.full)
+          PopupMenuItem<_Choice>(
+            key: const ValueKey('new-vault'),
+            value: const _NewVault(),
+            enabled: menu.newVaultWords == null,
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 28,
+                  child: Icon(Icons.lock_outline_rounded, size: 18),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('New vault on this device'),
+                      if (menu.newVaultWords case final words?)
+                        Text(
+                          words,
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: c.muted, fontSize: 12),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (signOut)
           PopupMenuItem<_Choice>(
             key: const ValueKey('sign-out-account'),
             value: const _SignOut(),
             child: Row(
               children: [
-                const SizedBox(
+                SizedBox(
                   width: 28,
-                  child: Icon(Icons.logout_rounded, size: 18),
+                  child: Icon(
+                    menu.shownIsLocal
+                        ? Icons.delete_outline_rounded
+                        : Icons.logout_rounded,
+                    size: 18,
+                  ),
                 ),
                 Expanded(
                   child: Text(
@@ -321,7 +418,7 @@ class AccountFooter extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      shown.email,
+                      shown.local ? onThisDeviceOnly : shown.email,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: c.muted, fontSize: 12),
                     ),
@@ -399,10 +496,7 @@ class AccountsList extends StatelessWidget {
               ],
             ),
             subtitle: Text(
-              [
-                if (a.name != null) a.email else a.host,
-                if (!a.unlocked) 'Locked',
-              ].join(' · '),
+              a.line,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
@@ -416,10 +510,25 @@ class AccountsList extends StatelessWidget {
           enabled: !menu.full,
           onTap: () => choose(const _Add()),
         ),
+        if (menu.onNewVault != null && !menu.full)
+          ListTile(
+            key: const ValueKey('new-vault'),
+            leading: const Icon(Icons.lock_outline_rounded),
+            title: const Text('New vault on this device'),
+            subtitle: menu.newVaultWords == null
+                ? null
+                : Text(menu.newVaultWords!),
+            enabled: menu.newVaultWords == null,
+            onTap: () => choose(const _NewVault()),
+          ),
         if (signOut)
           ListTile(
             key: const ValueKey('sign-out-account'),
-            leading: const Icon(Icons.logout_rounded),
+            leading: Icon(
+              menu.shownIsLocal
+                  ? Icons.delete_outline_rounded
+                  : Icons.logout_rounded,
+            ),
             title: Text(
               menu.signOutLabel,
               maxLines: 2,
@@ -604,9 +713,11 @@ Future<String?> chooseAccount(
   AccountsMenu menu, {
   List<String>? among,
 }) async {
+  // Only accounts: asking whether a new item goes in a local vault comes
+  // with the second half of piece 7.
   final unlocked = [
     for (final a in menu.unlocked)
-      if (among == null || among.contains(a.id)) a,
+      if (!a.local && (among == null || among.contains(a.id))) a,
   ];
   if (unlocked.length < 2) {
     return unlocked.length == 1 ? unlocked.single.id : menu.shown;

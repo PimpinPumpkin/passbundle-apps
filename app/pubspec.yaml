@@ -21,6 +21,11 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    # The sheet someone who makes a vault that stays on their device fills
+    # in by hand (local_vault.dart); tools/make-sheet.py writes it, and
+    # tools/check-sheet.py checks it's what that writes.
+    - assets/sheet/passbundle-sheet.pdf
   fonts:
     # Google Sans Flex 5.000 (SIL Open Font License,
     # assets/fonts/GoogleSansFlex-OFL.txt), bundled so every platform draws the

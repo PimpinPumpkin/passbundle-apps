@@ -229,7 +229,7 @@ class _ExportDialogState extends State<ExportDialog> {
           )
         else ...[
           Text(
-            'Exports the ${_items(count)} in Personal.'
+            'Exports the ${_items(count)} in ${Core.isLocal() ? 'this vault' : 'Personal'}.'
             '${info.body['inOrganization'] == true ? ' An organization\'s items are exported in the web vault.' : ''}',
             style: muted,
           ),
