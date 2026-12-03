@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use super::super::backups::{self, item_count, listed_files, LastBackup};
 use super::super::{items, Backup, BackupError, Choice, KeepError, Local};
-use super::{LocalError, LocalVault, TRIES};
+use super::{may_change, LocalError, LocalVault, TRIES};
 
 /// A backup saved: whether `local.json` now says so (not for one to hand
 /// on, nor if it couldn't be written), and how many attachments the body
@@ -151,6 +151,7 @@ impl LocalVault {
     /// as a vault just made is. Its first file is the backup's own part,
     /// the same bytes.
     pub fn restore(local: &Local, backup: &mut Backup) -> Result<LocalVault, LocalError> {
+        may_change(false)?;
         let (kept, body) = local.restore_new(backup)?;
         let mut vault = LocalVault::locked(local, kept.id().clone());
         vault.opened(kept, body);
@@ -192,6 +193,7 @@ impl LocalVault {
     /// in its folder, has another master password: opening it afterwards
     /// would delete that copy.
     pub fn replace_with(&mut self, backup: &Backup) -> Result<(), LocalError> {
+        may_change(true)?;
         match self.local.replace(&self.id, backup) {
             Ok((kept, body)) => {
                 self.lock();

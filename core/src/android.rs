@@ -47,6 +47,34 @@ pub fn init<'caller>(
         .resolve::<ThrowRuntimeExAndDefault>();
 }
 
+/// The MDM's managed configuration (app_restrictions.xml), which only
+/// Kotlin can read: the server, the organization key fingerprint, and
+/// `local_vaults`, each the text the MDM set ("" for none), handed on by
+/// `Core.start` before anything else of the core's, from the app's screens
+/// and each of its services, and again whenever Android says the MDM
+/// changed them (`ACTION_APPLICATION_RESTRICTIONS_CHANGED`). Until then
+/// local vaults are refused (managed.rs, DESIGN.md in the meta repo, "The
+/// managed setting (piece 6)").
+#[cfg(feature = "ffi")]
+#[jni_mangle("com.passbundle.app.Core")]
+pub fn managed<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    server_url: JString<'caller>,
+    org_key_fingerprint: JString<'caller>,
+    local_vaults: JString<'caller>,
+) {
+    unowned_env
+        .with_env(|env| -> JniResult<()> {
+            let server_url = server_url.try_to_string(env)?;
+            let org_key_fingerprint = org_key_fingerprint.try_to_string(env)?;
+            let local_vaults = local_vaults.try_to_string(env)?;
+            crate::managed::hand_on(&server_url, &org_key_fingerprint, &local_vaults);
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
 /// An item's value for autofill to fill ("username", "password", "totp"
 /// (the current code), "field:<index>", or a card's or an identity's, as
 /// `Item::detail` names them), from the account it's in (by its id on this

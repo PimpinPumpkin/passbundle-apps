@@ -7,6 +7,7 @@ mod backups;
 mod export;
 mod limits;
 mod links;
+mod managed;
 mod marks;
 mod merging;
 mod power;

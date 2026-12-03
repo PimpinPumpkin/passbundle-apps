@@ -290,9 +290,10 @@ fn with_vault_waiting(id: &str, call: impl FnOnce(Target) -> Value + Send) -> *m
 /// its words, with `local: true`, and what they need to say more: wrong
 /// tries in a row (`tries`, and `unknownCharacter`), a vault locked by a new
 /// master password elsewhere (`locked`), an item or folder another window
-/// changed (`changed`), a save the disk didn't confirm (`notConfirmed`), and
-/// a file that isn't whole (`notWhole`, with `previous` when an earlier copy
-/// can be opened instead).
+/// changed (`changed`), a save the disk didn't confirm (`notConfirmed`), a
+/// file that isn't whole (`notWhole`, with `previous` when an earlier copy
+/// can be opened instead), and local vaults not allowed here (`off`, why
+/// not, as `pb_local_allowed` says it).
 fn local_failed(error: LocalError) -> Value {
     let mut answer = json!({ "ok": false, "error": error.to_string(), "local": true });
     match error {
@@ -322,6 +323,7 @@ fn local_failed(error: LocalError) -> Value {
             answer["tries"] = json!(tries);
             answer["unknownCharacter"] = json!(unknown_character);
         }
+        LocalError::Off { why, .. } => answer["off"] = json!(why.why()),
         _ => {}
     }
     answer
@@ -5878,6 +5880,75 @@ pub extern "C" fn pb_test_browsers_read() -> *mut c_char {
             .unwrap_or_else(|p| p.into_inner()),
     );
     out(json!({ "ok": true, "read": read }))
+}
+
+// The managed setting (DESIGN.md in the meta repo, "The managed setting
+// (piece 6)"): whether vaults that are only on this device may be made,
+// restored, and changed here. A computer's core reads it from where only an
+// administrator writes (managed.rs); a phone's own code hands it on.
+
+/// Whether local vaults may be made, restored, and changed on this device
+/// now: `{ok, allowed, why}`, with `why` null when they may, else
+/// `"managed"` (the device is managed and doesn't say `on`), `"off"`
+/// (nothing manages it, and it says `off`), or `"notRead"` (a phone whose
+/// own code hasn't handed the core its managed configuration yet). A vault
+/// already here still opens, backs up, exports, and deletes, and nothing
+/// else. Read again at each call.
+#[no_mangle]
+pub extern "C" fn pb_local_allowed() -> *mut c_char {
+    let here = crate::managed::local_vaults();
+    out(json!({
+        "ok": true,
+        "allowed": here == crate::managed::LocalVaults::Allowed,
+        "why": here.why(),
+    }))
+}
+
+/// The iPhone's app delegate hands the core the MDM's managed app
+/// configuration (`com.apple.configuration.managed`), which only Swift can
+/// read: the server, the organization key fingerprint, and `local_vaults`,
+/// each the text the MDM set ("" or null for none). As the app launches,
+/// before any Dart runs, and again whenever the MDM changes it. Until then
+/// local vaults are refused (`notRead`). Android's Kotlin hands the same
+/// through JNI (android.rs, `managed`); a computer's core reads its own.
+///
+/// # Safety
+/// Every pointer is null or a NUL-terminated UTF-8 string, valid for the call.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub unsafe extern "C" fn pb_set_managed(
+    server_url: *const c_char,
+    org_key_fingerprint: *const c_char,
+    local_vaults: *const c_char,
+) {
+    crate::managed::hand_on(
+        &text(server_url),
+        &text(org_key_fingerprint),
+        &text(local_vaults),
+    );
+}
+
+/// Stands in for the places an administrator sets the managed values, for
+/// tests (the test-hooks feature): `{"ServerUrl", "OrgKeyFingerprint",
+/// "LocalVaults"}`, each text or left out, read in their place from now;
+/// anything that isn't that (`null`, or nothing) goes back to the places.
+///
+/// # Safety
+/// `given` is null or a NUL-terminated UTF-8 string, valid for the call.
+#[cfg(feature = "test-hooks")]
+#[no_mangle]
+pub unsafe extern "C" fn pb_test_managed(given: *const c_char) -> *mut c_char {
+    let given: Option<serde_json::Map<String, Value>> = serde_json::from_str(&text(given)).ok();
+    let policy = given.map(|values| {
+        let value = |name: &str| values.get(name).and_then(Value::as_str).map(str::to_owned);
+        crate::managed::Policy {
+            server_url: value("ServerUrl"),
+            org_key_fingerprint: value("OrgKeyFingerprint"),
+            local_vaults: value("LocalVaults"),
+        }
+    });
+    crate::managed::test_hooks::give(policy);
+    out(json!({ "ok": true }))
 }
 
 // A local vault's life (DESIGN.md in the meta repo, "A local vault in the

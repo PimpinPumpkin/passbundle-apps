@@ -118,6 +118,9 @@ class MainActivity : FlutterActivity() {
                     // The organization key fingerprint the MDM set next to it,
                     // for account recovery at unlock, as it is: the core
                     // decides whether it's one (core.dart, recoveryAtUnlock).
+                    // The third, local_vaults, never comes this way: Core.start
+                    // hands all three straight to the core, from every
+                    // activity and service, before Dart can ask for anything.
                     "managedOrgKey" ->
                         result.success(
                             getSystemService(android.content.RestrictionsManager::class.java)

@@ -12,6 +12,9 @@ import UserNotifications
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // The organization's managed app configuration, to the core before any
+    // Dart runs, and again whenever the MDM changes it (Managed, below).
+    Managed.watch()
     Snapshot.cover()
     // Expiration reminders (Reminders.swift): one shown while PassBundle is
     // in front, or tapped, comes here, even when the tap opens the app.
@@ -56,6 +59,8 @@ import UserNotifications
       // The organization key fingerprint the MDM set next to it
       // (`org_key_fingerprint`), for account recovery at unlock, as it is:
       // the core decides whether it's one (core.dart, recoveryAtUnlock).
+      // The third, `local_vaults`, never comes this way: Managed hands all
+      // three straight to the core as the app launches.
       case "managedOrgKey":
         let managed = UserDefaults.standard.dictionary(forKey: "com.apple.configuration.managed")
         let pin = managed?["org_key_fingerprint"] as? String
@@ -736,6 +741,39 @@ enum AutoFillSetup {
     ASSettingsHelper.openCredentialProviderAppSettings { error in
       DispatchQueue.main.async { done(error == nil ? "settings" : nil) }
     }
+  }
+}
+
+/// What an organization's MDM set for the app (its managed app
+/// configuration, `com.apple.configuration.managed`), which only Swift can
+/// read, handed to the core as it is: the server, the organization key
+/// fingerprint, and whether vaults that are only on this iPhone are allowed
+/// (`local_vaults`), "" for each the MDM didn't set or set as something other
+/// than text. The core decides what they mean (managed.rs), and until
+/// they're handed it refuses to make, restore, or change a vault that's only
+/// on this iPhone (DESIGN.md in the meta repo, "The managed setting (piece
+/// 6)"). They go straight to the core, never through Dart. iOS posts
+/// `UserDefaults.didChangeNotification` when the MDM changes the
+/// configuration while the app runs (and for any other change to the app's
+/// settings), so each is handed on again.
+@MainActor
+enum Managed {
+  private static var watching: NSObjectProtocol?
+
+  static func watch() {
+    handOn()
+    guard watching == nil else { return }
+    watching = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+    ) { _ in
+      MainActor.assumeIsolated { handOn() }
+    }
+  }
+
+  static func handOn() {
+    let managed = UserDefaults.standard.dictionary(forKey: "com.apple.configuration.managed")
+    let text = { (key: String) -> String in managed?[key] as? String ?? "" }
+    pb_set_managed(text("server_url"), text("org_key_fingerprint"), text("local_vaults"))
   }
 }
 

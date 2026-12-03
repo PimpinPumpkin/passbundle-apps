@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.RestrictionsManager
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
@@ -20,20 +21,25 @@ object Core {
     }
 
     private var screenWatcher: BroadcastReceiver? = null
+    private var managedWatcher: BroadcastReceiver? = null
 
     /**
      * Before anything else of the core's, from each of the app's activities
-     * and services that use it: [init], and the phone locking (its screen
-     * going off) locking the vault if the person chose that, in the core
-     * itself, for as long as this process runs (docs/phones.md, "Locking").
-     * Autofill and passkeys can unlock the vault with biometrics while the
-     * app's screens aren't running, or show it locked, so locking can't wait
-     * for them (MainActivity tells the screens as well).
+     * and services that use it: [init]; the organization's managed
+     * configuration handed to the core ([handManagedOn]), now and whenever
+     * the MDM changes it while this process runs; and the phone locking (its
+     * screen going off) locking the vault if the person chose that, in the
+     * core itself, for as long as this process runs (docs/phones.md,
+     * "Locking"). Autofill and passkeys can unlock the vault with biometrics
+     * while the app's screens aren't running, or show it locked, so locking
+     * can't wait for them (MainActivity tells the screens as well).
      */
     @JvmStatic
     @Synchronized
     fun start(context: Context) {
         init(context)
+        handManagedOn(context)
+        watchManaged(context)
         if (screenWatcher != null) return
         val receiver =
             object : BroadcastReceiver() {
@@ -55,8 +61,60 @@ object Core {
         screenWatcher = receiver
     }
 
+    /**
+     * The organization's managed configuration (app_restrictions.xml), which
+     * only Kotlin can read, handed to the core as it is: the server, the
+     * organization key fingerprint, and whether vaults that are only on this
+     * phone are allowed (`local_vaults`), "" for each the MDM didn't set or
+     * set as something other than text. The core decides what they mean
+     * (managed.rs), and until they're handed it refuses to make, restore, or
+     * change a vault that's only on this phone (DESIGN.md in the meta repo,
+     * "The managed setting (piece 6)"). They go straight to the core, never
+     * through Dart. If Android can't give the configuration, nothing is
+     * handed, and what was handed before stays.
+     */
+    private fun handManagedOn(context: Context) {
+        val restrictions =
+            try {
+                context.getSystemService(RestrictionsManager::class.java)?.applicationRestrictions
+            } catch (e: RuntimeException) {
+                null
+            } ?: return
+        managed(
+            restrictions.getString("server_url") ?: "",
+            restrictions.getString("org_key_fingerprint") ?: "",
+            restrictions.getString("local_vaults") ?: "",
+        )
+    }
+
+    /**
+     * Android tells a running app the MDM changed its managed configuration
+     * only through a receiver registered while it runs (never one in the
+     * manifest), so one is, once per process: each change is handed on.
+     */
+    private fun watchManaged(context: Context) {
+        if (managedWatcher != null) return
+        val receiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    handManagedOn(context)
+                }
+            }
+        val filter = IntentFilter(Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED)
+        val app = context.applicationContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            app.registerReceiver(receiver, filter)
+        }
+        managedWatcher = receiver
+    }
+
     /** Before anything reaches the network: Android's own certificate checks need the app's context. */
     @JvmStatic external fun init(context: Context)
+
+    /** The managed configuration's three values, as [handManagedOn] read them, to the core (android.rs). */
+    @JvmStatic external fun managed(serverUrl: String, orgKeyFingerprint: String, localVaults: String)
 
     /** The screen went off: locks if the person chose that, or the policy says so ([start]); whether it does. */
     @JvmStatic external fun screenOff(): Boolean
