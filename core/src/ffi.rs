@@ -18,7 +18,7 @@
 //! (`with_vault`, which hands the call a `Target`), and refused by an
 //! account's (`with_app`), never falling through to `App::nobody`. Its life
 //! has calls of its own (`pb_local_*`), which take its master password as
-//! bytes and a length, never as text.
+//! bytes and a length, never as text, and so do its backups' (piece 5).
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -36,7 +36,7 @@ use crate::autolock::{self, Preferences};
 use crate::error::Error;
 use crate::expiration;
 use crate::generator;
-use crate::local::{LocalError, LocalVault};
+use crate::local::{LocalError, LocalVault, RestoreError};
 use crate::secrets::{MemorySecretStore, OsSecretStore, SecretStore};
 use crate::store::Store;
 use crate::templates;
@@ -314,6 +314,13 @@ fn local_failed(error: LocalError) -> Value {
         LocalError::NotWhole { previous, .. } => {
             answer["notWhole"] = json!(true);
             answer["previous"] = json!(previous.is_some());
+        }
+        LocalError::Restore(RestoreError::WrongPassword {
+            unknown_character,
+            tries,
+        }) => {
+            answer["tries"] = json!(tries);
+            answer["unknownCharacter"] = json!(unknown_character);
         }
         _ => {}
     }
@@ -6046,6 +6053,198 @@ pub unsafe extern "C" fn pb_local_bulk(
                 .map_or_else(local_failed, |outcome| outcome.json()),
             None => local_failed(LocalError::Missing),
         }
+    })
+}
+
+// A local vault's backups (DESIGN.md in the meta repo, "Backups in the core
+// (piece 5)"): saving one with no master password asked, when the last one
+// was and the reminder, and restoring one with its own master password, as
+// bytes and a length. The app's Dart calls none of these before piece 7.
+
+/// Milliseconds since 1970, as the screens take a time.
+fn millis(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// Saves a backup of an open local vault at `path`, from the pickers Export
+/// uses, with no master password asked: its own file, as it is, written in
+/// pieces, flushed, read back, and opened with the keys in memory before it
+/// answers `{ok, recorded, attachmentsLeftOut}`. Never through a link, never
+/// over anything at `path`, and a failure leaves no part of it there. With
+/// `hand_on`, `path` is in the app's own folder for a phone's picker to copy
+/// (`handOnFile`), and it's the last backup only once
+/// `pb_local_backup_handed_on` says the picker kept it. `recorded`: when it
+/// was is kept (not for one to hand on). `attachmentsLeftOut`: how many the
+/// vault lists that a backup doesn't have yet (piece 12).
+///
+/// # Safety
+/// `id` and `path` are each null or a NUL-terminated UTF-8 string, for the
+/// call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_backup(
+    id: *const c_char,
+    path: *const c_char,
+    hand_on: bool,
+) -> *mut c_char {
+    let (id, path) = (text(id), text(path));
+    with_accounts_waiting(|accounts| match accounts.local(&id) {
+        Some(vault) => match vault.back_up(std::path::Path::new(&path), hand_on) {
+            Ok(done) => json!({
+                "ok": true,
+                "recorded": done.recorded,
+                "attachmentsLeftOut": done.left_out,
+            }),
+            Err(e) => local_failed(e),
+        },
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// A phone's picker kept the backup `pb_local_backup` wrote to hand on: it's
+/// the vault's last backup from now. `{ok, recorded}`, or the words when
+/// none is waiting.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_backup_handed_on(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts(|accounts| match accounts.local(&id) {
+        Some(vault) => match vault.handed_on() {
+            Ok(recorded) => json!({ "ok": true, "recorded": recorded }),
+            Err(e) => local_failed(e),
+        },
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// When a local vault was last backed up on this device (`lastBackup`, in
+/// milliseconds since 1970, or null), which Settings always shows, and
+/// whether the backup reminder is due now (`remind`: only while it's open).
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_backup_status(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts(|accounts| match accounts.local(&id) {
+        Some(vault) => json!({
+            "ok": true,
+            "lastBackup": vault.last_backup().map(|last| millis(last.at)),
+            "remind": vault.backup_reminder(),
+        }),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// "Not now" to a local vault's backup reminder: it waits a week. `{ok}`.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_backup_not_now(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts(|accounts| match accounts.local(&id) {
+        Some(vault) => local_done(vault.backup_not_now()),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// Whether the file at `path` is a whole vault, before its master password
+/// is asked for: `{ok}`, or the words for why not (not a vault, made by a
+/// newer PassBundle, not whole, damaged, too large, settings PassBundle
+/// doesn't use). Nothing changes.
+///
+/// # Safety
+/// `path` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_restore_check(path: *const c_char) -> *mut c_char {
+    let path = text(path);
+    with_accounts_waiting(
+        |accounts| match accounts.restore_check(std::path::Path::new(&path)) {
+            Ok(()) => json!({ "ok": true }),
+            Err(e) => local_failed(e),
+        },
+    )
+}
+
+/// Opens the backup at `path` with its master password, however its
+/// characters were typed (NFC), and holds it to restore: `{ok, name, items,
+/// attachments, missing, neverSeen, warning, here}`. `items` doesn't count
+/// the trash; `missing` is how many attachments it lists that aren't all in
+/// the file. `here` is the vault on this device that's a copy of it, or
+/// null: `{id, items (null if it can't be counted without its password),
+/// savesApart (more than 0 when the one here is newer), mayReplace, why}`.
+/// With none, `neverSeen` is true and `warning` has the words to show. A
+/// wrong password answers the words with `tries`. Nothing on the disk
+/// changes.
+///
+/// # Safety
+/// `path` is null or a NUL-terminated UTF-8 string, and `password` is null
+/// or points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_restore_open(
+    path: *const c_char,
+    password: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let path = text(path);
+    let password = password_bytes(password, len);
+    with_accounts_waiting(|accounts| {
+        match accounts.restore_open(std::path::Path::new(&path), &password) {
+            Ok(backup) => {
+                let here = backup.here.as_ref().map(|(id, here)| {
+                    json!({
+                        "id": id,
+                        "items": here.items,
+                        "savesApart": here.saves_apart,
+                        "mayReplace": here.may_replace.is_ok(),
+                        "why": here.may_replace.as_ref().err().map(ToString::to_string),
+                    })
+                });
+                let never_seen = here.is_none();
+                json!({
+                    "ok": true,
+                    "name": backup.name,
+                    "items": backup.items,
+                    "attachments": backup.attachments,
+                    "missing": backup.missing,
+                    "neverSeen": never_seen,
+                    "warning": never_seen.then_some(crate::local::NEVER_SEEN),
+                    "here": here,
+                })
+            }
+            Err(e) => local_failed(e),
+        }
+    })
+}
+
+/// Restores the backup `pb_local_restore_open` holds: with `id` empty, as a
+/// vault of its own under a new id here (refused while a vault here is a
+/// copy of it, or five accounts and vaults are here); otherwise in place of
+/// the vault here with that id, a copy of it, which is kept as a previous
+/// copy ("Replace"). `{ok, id}`, and it's open; or the words, and the
+/// backup is still held to try again.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_restore(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts_waiting(|accounts| match accounts.restore(&id) {
+        Ok(id) => json!({ "ok": true, "id": id }),
+        Err(e) => local_failed(e),
+    })
+}
+
+/// Lets go of the backup held to restore, wiping its keys and items: `{ok}`.
+#[no_mangle]
+pub extern "C" fn pb_local_restore_cancel() -> *mut c_char {
+    with_accounts(|accounts| {
+        accounts.restore_cancel();
+        json!({ "ok": true })
     })
 }
 

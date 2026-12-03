@@ -28,7 +28,8 @@ impl LocalVault {
     }
 
     /// Archives an item, or takes it out of the archive (`archived` false).
-    /// One in the trash is restored first.
+    /// One in the trash is refused (`InTrash`, "Restore it first."), as for
+    /// an account, and nothing is saved.
     pub fn set_archived(&mut self, id: &str, archived: bool) -> Result<(), LocalError> {
         self.mark(id, &Bulk::Archive(archived))
     }

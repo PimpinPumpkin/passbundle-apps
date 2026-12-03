@@ -50,14 +50,18 @@ pub enum Choice {
     /// A phone's reminders waiting for while the app is closed
     /// (`expiration::Schedule`).
     Schedule,
+    /// When the person last said "Not now" to the backup reminder
+    /// (backups.rs).
+    BackupReminder,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 4] = [
+    pub const ALL: [Choice; 5] = [
         Choice::Preferences,
         Choice::Generator,
         Choice::Reminders,
         Choice::Schedule,
+        Choice::BackupReminder,
     ];
 
     pub fn name(self) -> &'static str {
@@ -66,6 +70,7 @@ impl Choice {
             Choice::Generator => "generator.json",
             Choice::Reminders => "reminders.json",
             Choice::Schedule => "schedule.json",
+            Choice::BackupReminder => "backup-reminder.json",
         }
     }
 
@@ -285,6 +290,11 @@ impl Local {
         self.app.join("local")
     }
 
+    /// The app's folder, where `local.json` is (backups.rs).
+    pub(super) fn app(&self) -> &Path {
+        &self.app
+    }
+
     /// A vault's folder, opened: neither it nor `local/` may be a link, and
     /// both must be the person's. `private` closes either to others where
     /// it's open to them.
@@ -342,6 +352,24 @@ impl Local {
     /// didn't confirm it's kept.
     pub fn make(&self, vault: &Unlocked, body: &Body) -> Result<Kept, KeepError> {
         let saved = vault.save(body).map_err(KeepError::Refused)?;
+        let id = self.make_first(|folder| write_new(folder, &saved, body))?;
+        Ok(Kept {
+            local: self.clone(),
+            id,
+            mac: saved.file.mac(),
+            vault: saved.vault,
+            unconfirmed: None,
+        })
+    }
+
+    /// Making a vault's folder and putting its first file in place, steps 1
+    /// to 6 of "Making a vault": `write` is steps 3 and 4, `PARTIAL` made
+    /// new, written, flushed, and read back. A vault made, or a backup
+    /// restored as a vault of its own (restore.rs). Gives its id.
+    pub(super) fn make_first(
+        &self,
+        write: impl FnOnce(&Folder) -> Result<(), KeepError>,
+    ) -> Result<FolderId, KeepError> {
         // 1. The app's folder, as the app makes it, if it isn't there yet.
         crate::store::private_dir(&self.app)?;
         let (local, made) = Folder::open_or_make(&self.dir())?;
@@ -366,7 +394,7 @@ impl Local {
             local.flush(None)?;
             let folder = local.folder(id.as_str())?;
             // 3 and 4.
-            write_new(&folder, &saved, body)?;
+            write(&folder)?;
             // 5.
             if folder.kind(VAULT)? != Kind::Missing {
                 return Err(KeepError::NotOurs);
@@ -385,13 +413,7 @@ impl Local {
         folder
             .flush(Some(VAULT))
             .map_err(|_| KeepError::NotConfirmed)?;
-        Ok(Kept {
-            local: self.clone(),
-            id,
-            mac: saved.file.mac(),
-            vault: saved.vault,
-            unconfirmed: None,
-        })
+        Ok(id)
     }
 
     /// A vault's `vault`, read up to its password, or why it can't be and
@@ -443,23 +465,7 @@ impl Local {
         folder.remove(KEEPING)?;
         // 2 and 3.
         let damaged = if folder.kind(VAULT)? == Kind::File {
-            let name = (1..=MOST_DAMAGED)
-                .map(|n| format!("{DAMAGED}{n}"))
-                .find(|name| matches!(folder.kind(name), Ok(Kind::Missing)))
-                .ok_or(KeepError::Io(io::ErrorKind::AlreadyExists))?;
-            if let Err(error) = second_name(&folder, VAULT, &name) {
-                // Part of a copy of its own is deleted; a name something
-                // else took meanwhile is left.
-                if !matches!(
-                    error,
-                    KeepError::Io(io::ErrorKind::AlreadyExists) | KeepError::NotOurs
-                ) {
-                    let _ = folder.remove(&name);
-                }
-                return Err(error);
-            }
-            folder.flush(Some(&name))?;
-            Some(name)
+            Some(keep_damaged(&folder)?)
         } else {
             None
         };
@@ -585,6 +591,31 @@ fn missing(error: io::Error) -> KeepError {
     }
 }
 
+/// Steps 2 and 3 of choosing a previous copy: a damaged `vault` kept as
+/// `damaged-<n>`, for the first `n` that's free, by a second name or a copy,
+/// never written over; then the folder flushed. Gives its name. Replacing a
+/// vault whose `vault` isn't whole with a backup keeps it the same way
+/// (restore.rs).
+pub(super) fn keep_damaged(folder: &Folder) -> Result<String, KeepError> {
+    let name = (1..=MOST_DAMAGED)
+        .map(|n| format!("{DAMAGED}{n}"))
+        .find(|name| matches!(folder.kind(name), Ok(Kind::Missing)))
+        .ok_or(KeepError::Io(io::ErrorKind::AlreadyExists))?;
+    if let Err(error) = second_name(folder, VAULT, &name) {
+        // Part of a copy of its own is deleted; a name something else took
+        // meanwhile is left.
+        if !matches!(
+            error,
+            KeepError::Io(io::ErrorKind::AlreadyExists) | KeepError::NotOurs
+        ) {
+            let _ = folder.remove(&name);
+        }
+        return Err(error);
+    }
+    folder.flush(Some(&name))?;
+    Ok(name)
+}
+
 /// Step 3 of a save: `vault` a plain file (or, where `vault_may_be_missing`,
 /// not there), and each previous copy and partial file a plain file or not
 /// there. Anything else stops it before anything changes.
@@ -617,7 +648,7 @@ fn holds_a_vault(folder: &Folder) -> io::Result<bool> {
 
 /// The previous copy that's whole and was saved the most times, by its
 /// header (the lowest number, when two say the same), with its file's date.
-fn newest_whole(folder: &Folder) -> Option<Previous> {
+pub(super) fn newest_whole(folder: &Folder) -> Option<Previous> {
     PreviousCopy::ALL
         .into_iter()
         .filter_map(|copy| {

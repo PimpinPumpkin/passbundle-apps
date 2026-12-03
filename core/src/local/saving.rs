@@ -240,6 +240,32 @@ impl Kept {
         Ok(Some(left))
     }
 
+    /// The vault's `vault` as it is on the disk now, read up to its
+    /// password, when it's the file this process last opened or saved (the
+    /// same MAC, right under the key in memory): what a backup copies
+    /// (backups.rs). Read without the lock, as opening reads it: a save
+    /// never changes a file in place, so the handle keeps reading this file.
+    /// Otherwise why not, as a save's step 4 says it: `Newer` (another
+    /// PassBundle's save, opened, to take in), `NewPassword`, `Older`, or
+    /// what's wrong with it (`OnDisk`).
+    pub(super) fn current(&self) -> Result<Checked<File>, KeepError> {
+        let folder = self.local.vault_folder(&self.id, false)?;
+        match folder.kind(VAULT)? {
+            Kind::File => {}
+            Kind::Missing => return Err(KeepError::Missing),
+            Kind::Folder | Kind::Other => return Err(KeepError::NotOurs),
+        }
+        let on_disk = Checked::read(folder.read(VAULT)?).map_err(KeepError::OnDisk)?;
+        let mac = on_disk.mac();
+        if mac != self.mac {
+            return Err(self.compare(on_disk, mac));
+        }
+        if !on_disk.is_made_with(self.vault.user_key()) {
+            return Err(KeepError::OnDisk(FileError::Changed));
+        }
+        Ok(on_disk)
+    }
+
     /// Step 4, when the file on the disk isn't the one this process last
     /// opened or saved: why nothing is saved.
     fn compare(&self, mut on_disk: Checked<File>, mac: [u8; MAC]) -> KeepError {
@@ -329,7 +355,7 @@ pub(super) fn is_just(from: &mut impl Read, parts: &[&[u8]]) -> io::Result<bool>
 
 /// Steps 9 to 11: the old file kept as `previous-1`, the others moved
 /// along, and the folder flushed before `vault` changes.
-fn keep_old(folder: &Folder) -> Result<(), KeepError> {
+pub(super) fn keep_old(folder: &Folder) -> Result<(), KeepError> {
     // 9.
     second_name(folder, VAULT, KEEPING)?;
     // 10.
@@ -365,7 +391,7 @@ pub(super) fn second_name(folder: &Folder, from: &str, to: &str) -> Result<(), K
 }
 
 /// The header's MAC of the file at `name`, if it's whole.
-fn mac_of(folder: &Folder, name: &str) -> Option<[u8; MAC]> {
+pub(super) fn mac_of(folder: &Folder, name: &str) -> Option<[u8; MAC]> {
     let file = folder.read(name).ok()?;
     Checked::read(file).ok().map(|checked| checked.mac())
 }

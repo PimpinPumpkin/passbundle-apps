@@ -54,17 +54,20 @@ use zeroize::Zeroizing;
 
 use super::edit::{folder_of, Change, List, Refused, Step};
 use super::{
-    items, json, Body, CantSet, Choice, FileError, FolderId, KeepError, Kept, Local,
-    MasterPassword, NewMasterPassword, Opening, Previous, PreviousCopy, Unlocked,
+    items, json, BackupError, Body, CantSet, Choice, FileError, FolderId, KeepError, Kept, Local,
+    MasterPassword, NewMasterPassword, Opening, Previous, PreviousCopy, RestoreError, Unlocked,
 };
 use crate::autolock::{AutoLock, Preferences};
 use crate::crypto::SymmetricKey;
 use crate::vault::{now_iso8601, Item, ItemDraft, ItemKind, Vault};
 
+mod backups;
 mod choices;
 mod export;
 mod marks;
 mod values;
+
+pub use backups::{BackedUp, Here};
 
 /// How many times a change is made again on another process's save before
 /// it gives up: each try takes the lock again.
@@ -90,6 +93,10 @@ pub struct LocalVault {
     /// the master password's field is on the lock screen; wiped as it's
     /// taken, and when the vault locks (values.rs).
     typed: Option<Zeroizing<String>>,
+    /// The save count of a backup written for a phone's picker to copy,
+    /// until the app says the picker kept it (backups.rs). Not a secret,
+    /// so locking keeps it.
+    to_hand_on: Option<u64>,
 }
 
 /// What's in memory while it's unlocked, all of it dropped (and wiped) when
@@ -195,6 +202,10 @@ pub enum LocalError {
     Core(crate::Error),
     /// Five accounts and local vaults are here already.
     TooMany,
+    /// A backup wasn't saved, and why. Nothing of it was left behind.
+    Backup(BackupError),
+    /// A backup wasn't restored, and why. Nothing here changed.
+    Restore(RestoreError),
 }
 
 impl From<KeepError> for LocalError {
@@ -269,6 +280,7 @@ impl LocalVault {
             preferences,
             autolock: AutoLock::new(Instant::now(), SystemTime::now()),
             typed: None,
+            to_hand_on: None,
         }
     }
 
@@ -430,6 +442,9 @@ impl LocalVault {
             }
         }
         self.local.delete(&self.id)?;
+        // When it was last backed up goes with it. If `local.json` can't
+        // be written, its entry stays, naming a vault that isn't here.
+        let _ = super::backups::forget(self.local.app(), &self.id);
         self.lock();
         Ok(())
     }
@@ -834,6 +849,29 @@ impl fmt::Display for LocalError {
             LocalError::FolderName => write!(f, "A folder needs a name."),
             LocalError::Core(error) => write!(f, "{error}"),
             LocalError::TooMany => write!(f, "PassBundle keeps up to {} accounts and vaults on this device. Delete a vault or sign out of an account to add another.", crate::accounts::MOST),
+            LocalError::Backup(BackupError::There) => write!(f, "There's already a file with that name there, so the backup wasn't saved. Choose another name."),
+            LocalError::Backup(BackupError::NoFolder) => write!(f, "That folder isn't there, so the backup wasn't saved. Choose another place."),
+            LocalError::Backup(BackupError::Disk { full: true }) => write!(f, "There isn't room there for the backup, so it wasn't saved. Choose another place, or free some space."),
+            LocalError::Backup(BackupError::Disk { full: false }) => write!(f, "PassBundle couldn't save the backup there, so it wasn't saved. Choose another place, then try again."),
+            LocalError::Backup(BackupError::ReadBack) => write!(f, "The backup didn't read back the same as this vault, so it wasn't saved. Check the drive, then try again."),
+            LocalError::Backup(BackupError::NoneToHandOn) => write!(f, "There's no backup waiting to be saved. Make the backup again."),
+            LocalError::Restore(RestoreError::File(FileError::NotAVault)) => write!(f, "This file isn't a PassBundle vault."),
+            LocalError::Restore(RestoreError::File(FileError::NewerApp)) => write!(f, "A newer version of PassBundle made this file. Update PassBundle, then try again."),
+            LocalError::Restore(RestoreError::File(FileError::NotWhole)) => write!(f, "This file isn't whole: part of it is missing. Try another copy of this backup."),
+            LocalError::Restore(RestoreError::File(FileError::Damaged)) => write!(f, "This file is damaged. Try another copy of this backup."),
+            LocalError::Restore(RestoreError::File(FileError::TooLarge)) => write!(f, "This file is larger than a vault can be, so PassBundle won't open it."),
+            LocalError::Restore(RestoreError::File(FileError::RefusedSettings)) => write!(f, "This file asks for settings PassBundle doesn't use, so it won't open it."),
+            LocalError::Restore(RestoreError::File(FileError::Changed)) => write!(f, "Something other than PassBundle changed this file."),
+            LocalError::Restore(RestoreError::File(FileError::NoMemory)) => write!(f, "This device doesn't have enough free memory right now. Close other apps, then try again."),
+            LocalError::Restore(RestoreError::File(FileError::Io(std::io::ErrorKind::NotFound))) => write!(f, "That file isn't there anymore."),
+            LocalError::Restore(RestoreError::File(FileError::WrongPassword { .. })) | LocalError::Restore(RestoreError::WrongPassword { tries: 0..=2, unknown_character: false }) => write!(f, "That master password doesn't open this backup."),
+            LocalError::Restore(RestoreError::File(_)) => write!(f, "PassBundle couldn't read this file. Try again."),
+            LocalError::Restore(RestoreError::WrongPassword { unknown_character: true, .. }) => write!(f, "That master password doesn't open this backup, or it has a character this version of PassBundle doesn't know. Update PassBundle, then try again."),
+            LocalError::Restore(RestoreError::WrongPassword { .. }) => write!(f, "That master password doesn't open this backup. If you're sure it's right, this file may have been changed: try another backup of it."),
+            LocalError::Restore(RestoreError::NothingOpen) => write!(f, "Choose a backup and type its master password first."),
+            LocalError::Restore(RestoreError::Here) => write!(f, "This vault is on this device already. Replace the one here with it, or cancel."),
+            LocalError::Restore(RestoreError::NotACopy) => write!(f, "That vault on this device isn't a copy of this backup, so it wasn't replaced."),
+            LocalError::Restore(RestoreError::OtherPassword) => write!(f, "The vault on this device has another master password than this backup, so PassBundle can't replace it with this backup yet. Nothing changed."),
         }
     }
 }
