@@ -45,7 +45,9 @@ mod write;
 mod tests;
 
 pub use body::{AttachmentId, Body};
-pub use folders::{FolderId, Found, KeepError, Local, Opening, Previous, PreviousCopy, Whole};
+pub use folders::{
+    Choice, FolderId, Found, KeepError, Local, Opening, Previous, PreviousCopy, Whole,
+};
 pub use header::Header;
 pub use keys::Settings;
 pub use password::{CantSet, MasterPassword, NewMasterPassword};

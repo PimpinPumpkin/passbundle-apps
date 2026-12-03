@@ -104,6 +104,14 @@ pub enum Skip {
     /// The organization doesn't let the person move it out of the shared
     /// folder it's in, or into that one (`may_place`).
     NoMove,
+    /// A local vault's item that another PassBundle changed since this one
+    /// last opened or saved the vault (local/vault/marks.rs): left as it's
+    /// saved now. An account's server answers for its own items instead.
+    Changed,
+    /// A local vault's item of a kind a newer PassBundle made, which can be
+    /// trashed, restored, and deleted for good, and nothing else
+    /// (local/vault/marks.rs).
+    NewerKind,
 }
 
 impl Skip {
@@ -119,6 +127,8 @@ impl Skip {
             Skip::OtherOwner => "otherOwner",
             Skip::HiddenPasswords => "hiddenPasswords",
             Skip::NoMove => "noMove",
+            Skip::Changed => "changed",
+            Skip::NewerKind => "newerKind",
         }
     }
 }
@@ -180,7 +190,7 @@ impl Outcome {
 }
 
 /// One item's part of a bulk action.
-enum Step {
+pub(crate) enum Step {
     /// As asked already: nothing to send.
     Already,
     /// Its own call: the favorite mark, with the folder it keeps.
@@ -188,7 +198,8 @@ enum Step {
         folder: Option<String>,
         favorite: bool,
     },
-    /// Its own call: the shared folders it's to be in.
+    /// Its own call: the shared folders it's to be in. Never a local
+    /// vault's, which has no shared folders.
     Place(Vec<String>),
     /// In the one call for all of them (Archive, the trash, restoring,
     /// deleting for good, a folder).
@@ -268,6 +279,51 @@ fn placed(vault: &Vault, item: &Item, to: &str, from: Option<&str>) -> Vec<Strin
         .collect()
 }
 
+/// Each item's part of a bulk action, and the items it leaves, with why: an
+/// account's (`App::bulk_plan`, `App::bulk`) and a local vault's
+/// (local/vault/marks.rs) alike. `may_use` says whether an item's secrets
+/// may be used, or the master password was given for the action. An item
+/// named twice counts once.
+#[allow(clippy::type_complexity)]
+pub(crate) fn plan(
+    vault: &Vault,
+    ids: &[String],
+    action: &Bulk,
+    may_use: impl Fn(&Item) -> bool,
+) -> Result<(Vec<(String, Step)>, Vec<(String, Skip)>)> {
+    let there = match action {
+        Bulk::Folder(Some(folder)) => vault.folders.contains_key(folder),
+        Bulk::SharedFolder { to, .. } => vault.collections.contains_key(to),
+        _ => true,
+    };
+    if !there {
+        return Err(Error::Damaged("no such folder"));
+    }
+    let mut seen = HashSet::new();
+    let mut steps = Vec::new();
+    let mut skipped = Vec::new();
+    for id in ids {
+        if !seen.insert(id.as_str()) {
+            continue;
+        }
+        let Some(item) = vault.item(id) else {
+            skipped.push((id.clone(), Skip::Gone));
+            continue;
+        };
+        match step(vault, item, action) {
+            Err(why) => skipped.push((id.clone(), why)),
+            // An item that asks for the master password offers nothing
+            // until it's given (the item's page shows no actions), so a
+            // bulk action leaves it unless it was given for this one.
+            Ok(_) if !may_use(item) => {
+                skipped.push((id.clone(), Skip::MasterPassword));
+            }
+            Ok(step) => steps.push((id.clone(), step)),
+        }
+    }
+    Ok((steps, skipped))
+}
+
 impl App {
     /// What `bulk` would do with these items, from the vault kept here:
     /// which it would act on, and which it would leave, with why. Nothing
@@ -281,8 +337,7 @@ impl App {
         })
     }
 
-    /// Each item's part of a bulk action, and the items it leaves. An item
-    /// named twice counts once.
+    /// Each item's part of a bulk action, and the items it leaves (`plan`).
     #[allow(clippy::type_complexity)]
     fn bulk_steps(
         &self,
@@ -291,37 +346,9 @@ impl App {
         password_given: bool,
     ) -> Result<(Vec<(String, Step)>, Vec<(String, Skip)>)> {
         let vault = self.vault.as_ref().ok_or(Error::SignedOut)?;
-        let there = match action {
-            Bulk::Folder(Some(folder)) => vault.folders.contains_key(folder),
-            Bulk::SharedFolder { to, .. } => vault.collections.contains_key(to),
-            _ => true,
-        };
-        if !there {
-            return Err(Error::Damaged("no such folder"));
-        }
-        let mut seen = HashSet::new();
-        let mut steps = Vec::new();
-        let mut skipped = Vec::new();
-        for id in ids {
-            if !seen.insert(id.as_str()) {
-                continue;
-            }
-            let Some(item) = vault.item(id) else {
-                skipped.push((id.clone(), Skip::Gone));
-                continue;
-            };
-            match step(vault, item, action) {
-                Err(why) => skipped.push((id.clone(), why)),
-                // An item that asks for the master password offers nothing
-                // until it's given (the item's page shows no actions), so a
-                // bulk action leaves it unless it was given for this one.
-                Ok(_) if !password_given && !self.may_use(item) => {
-                    skipped.push((id.clone(), Skip::MasterPassword));
-                }
-                Ok(step) => steps.push((id.clone(), step)),
-            }
-        }
-        Ok((steps, skipped))
+        plan(vault, ids, action, |item| {
+            password_given || self.may_use(item)
+        })
     }
 
     /// Does one thing to several items, then syncs once. Items the person

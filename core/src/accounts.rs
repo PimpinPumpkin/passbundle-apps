@@ -22,6 +22,12 @@
 //!
 //! An install from before several accounts kept its one account in the
 //! app's folder itself; opening carries it over as the first account.
+//!
+//! Local vaults (local/, DESIGN.md in the meta repo, "A local vault in the
+//! core (piece 4)", "The bridge") are kept beside the accounts: each vault's
+//! folder in `local/` is found as the app opens and held, locked, as a
+//! `LocalVault`, and nothing of one is in accounts.json. `app` never answers
+//! a local vault's id; `local` does.
 
 use std::collections::HashMap;
 use std::fs;
@@ -37,6 +43,7 @@ use crate::autolock::{Readings, Reason};
 use crate::error::{Error, Result};
 use crate::expiration::{Counts, Date, Schedule};
 use crate::kdf::normalize_email;
+use crate::local::{Found, Local, LocalError, LocalVault};
 use crate::secrets::SecretStore;
 use crate::security_key::{KeyAnswer, SecurityKeyRequest};
 use crate::server::Device;
@@ -157,6 +164,10 @@ pub struct Accounts {
     /// app's folder (no accounts.json, no folders removed, no policy's sign
     /// out), since the app may be signing in or out in it meanwhile.
     beside: bool,
+    /// `local/` in the app's folder, and the local vaults in it, in the
+    /// order they were found and made: each locked until it's opened.
+    local: Local,
+    locals: Vec<LocalVault>,
 }
 
 /// An account's id on this device: 32 hex digits, made here.
@@ -263,8 +274,11 @@ impl Accounts {
             agent: None,
             labels: HashMap::new(),
             beside: false,
+            local: Local::in_app_folder(dir),
+            locals: Vec::new(),
         };
         accounts.list = kept.iter().map(|id| accounts.app_for(id)).collect();
+        accounts.find_locals();
         // Each one's name and color as kept, a color of its own where it has
         // none (an install from before, a sign-in that finished as the app
         // stopped), and a name only as the person gave it.
@@ -328,6 +342,10 @@ impl Accounts {
             agent: None,
             labels: HashMap::new(),
             beside: true,
+            // The iPhone's AutoFill extension opens no local vault yet
+            // (DESIGN.md in the meta repo, piece 11).
+            local: Local::in_app_folder(dir),
+            locals: Vec::new(),
         };
         accounts.list = kept
             .iter()
@@ -355,6 +373,81 @@ impl Accounts {
     /// it (`open_beside`).
     pub fn is_beside(&self) -> bool {
         self.beside
+    }
+
+    /// Holds each vault's folder in `local/` not held yet, locked: what
+    /// `Local::list` calls a vault. A folder being made, or anything else
+    /// there, is left alone, and a `local/` that can't be read holds none.
+    /// Nothing in `local/` changes.
+    fn find_locals(&mut self) {
+        let Ok(found) = self.local.list() else {
+            return;
+        };
+        for found in found {
+            if let Found::Vault(id) = found {
+                let held = self.locals.iter().any(|v| *v.id() == id);
+                if !held && !self.list.iter().any(|a| a.id() == id.as_str()) {
+                    self.locals.push(LocalVault::locked(&self.local, id));
+                }
+            }
+        }
+    }
+
+    /// Whether `id` is a local vault's here.
+    pub fn is_local(&self, id: &str) -> bool {
+        self.locals.iter().any(|v| v.id().as_str() == id)
+    }
+
+    /// A local vault, by its id here.
+    pub fn local(&mut self, id: &str) -> Option<&mut LocalVault> {
+        self.locals.iter_mut().find(|v| v.id().as_str() == id)
+    }
+
+    /// The local vaults here, in the order they were found and made.
+    pub fn locals(&self) -> &[LocalVault] {
+        &self.locals
+    }
+
+    /// Makes a local vault, under a new master password (as `LocalVault::make`
+    /// checks it), named `name`; it's open. Refused when `MOST` accounts and
+    /// local vaults are here already. A vault the disk didn't confirm is
+    /// made all the same: it's held, locked, and opens with its password.
+    pub fn make_local(
+        &mut self,
+        password: &[u8],
+        name: &str,
+    ) -> std::result::Result<String, LocalError> {
+        if self.list.len() + self.locals.len() >= MOST {
+            return Err(LocalError::TooMany);
+        }
+        match LocalVault::make(&self.local, password, name) {
+            Ok(vault) => {
+                let id = vault.id().as_str().to_owned();
+                self.locals.push(vault);
+                Ok(id)
+            }
+            Err(error) => {
+                self.find_locals();
+                Err(error)
+            }
+        }
+    }
+
+    /// Deletes a local vault, once its master password is given
+    /// (`LocalVault::delete`), and lets it go.
+    pub fn delete_local(
+        &mut self,
+        id: &str,
+        password: &[u8],
+    ) -> std::result::Result<(), LocalError> {
+        let at = self
+            .locals
+            .iter()
+            .position(|v| v.id().as_str() == id)
+            .ok_or(LocalError::Missing)?;
+        self.locals[at].delete(password)?;
+        self.locals.remove(at);
+        Ok(())
     }
 
     fn folders(&self) -> PathBuf {
@@ -1031,9 +1124,11 @@ impl Accounts {
         }
     }
 
-    /// Locks one account; the others stay as they are.
+    /// Locks one account, or a local vault; the others stay as they are.
     pub fn lock(&mut self, id: &str) {
-        if let Some(app) = self.app_kept(id) {
+        if let Some(vault) = self.local(id) {
+            vault.lock();
+        } else if let Some(app) = self.app_kept(id) {
             app.lock();
         }
     }
@@ -1089,12 +1184,18 @@ impl Accounts {
     }
 
     /// Locks each account whose time is up, by its own choices and policy
-    /// (`App::tick`); answers which locked, and why.
+    /// (`App::tick`), and each local vault by its own choices; answers which
+    /// locked, and why.
     pub fn tick(&mut self, readings: &Readings) -> Vec<(String, Reason)> {
         let mut locked = Vec::new();
         for app in &mut self.list {
             if let Some(reason) = app.tick(readings) {
                 locked.push((app.id().to_owned(), reason));
+            }
+        }
+        for vault in &mut self.locals {
+            if let Some(reason) = vault.tick(readings) {
+                locked.push((vault.id().as_str().to_owned(), reason));
             }
         }
         self.sweep();
@@ -1110,27 +1211,40 @@ impl Accounts {
                 locked.push(app.id().to_owned());
             }
         }
+        for vault in &mut self.locals {
+            if vault.tick_at(readings, now, wall).is_some() {
+                locked.push(vault.id().as_str().to_owned());
+            }
+        }
         self.sweep();
         locked
     }
 
     /// The app left the screen: each account locks if its own choice, or
-    /// its policy, is "Immediately" (`App::left`). Whether any did.
+    /// its policy, is "Immediately" (`App::left`), and each local vault by
+    /// its own choice. Whether any did.
     pub fn left(&mut self) -> bool {
         let mut any = false;
         for app in &mut self.list {
             any |= app.left();
+        }
+        for vault in &mut self.locals {
+            any |= vault.left();
         }
         self.sweep();
         any
     }
 
     /// The computer is about to sleep (or a phone's screen went off): each
-    /// account locks if its own choice, or its policy, says to. Whether any did.
+    /// account locks if its own choice, or its policy, says to, and each
+    /// local vault by its own choice. Whether any did.
     pub fn sleeping(&mut self) -> bool {
         let mut any = false;
         for app in &mut self.list {
             any |= app.sleeping();
+        }
+        for vault in &mut self.locals {
+            any |= vault.sleeping();
         }
         self.sweep();
         any
@@ -1144,10 +1258,12 @@ impl Accounts {
         }
     }
 
-    /// The person used the app just now, in this account (its own wait
-    /// starts again; the others keep theirs).
+    /// The person used the app just now, in this account or local vault
+    /// (its own wait starts again; the others keep theirs).
     pub fn used(&mut self, id: &str) {
-        if let Some(app) = self.app_kept(id) {
+        if let Some(vault) = self.local(id) {
+            vault.used();
+        } else if let Some(app) = self.app_kept(id) {
             app.used();
         }
     }
@@ -1183,11 +1299,11 @@ impl Accounts {
         self.agent = Some((address, program));
     }
 
-    /// What a phone says while PassBundle is closed, for every account here
-    /// (docs/phones.md): each unlocked account's reminders worked out again
-    /// (`App::schedule_reminders`), each locked one's as they were last,
-    /// added up by day from today, the soonest 30 days (expiration.rs,
-    /// `plan`). Beside the app, nothing.
+    /// What a phone says while PassBundle is closed, for every account and
+    /// local vault here (docs/phones.md): each unlocked one's reminders
+    /// worked out again (`App::schedule_reminders`), each locked one's as
+    /// they were last, added up by day from today, the soonest 30 days
+    /// (expiration.rs, `plan`). Beside the app, nothing.
     pub fn reminder_plan(&mut self) -> Vec<(Date, Counts)> {
         self.reminder_plan_on(Date::today())
     }
@@ -1202,7 +1318,17 @@ impl Accounts {
                 let _ = app.schedule_reminders(today);
             }
         }
-        let schedules: Vec<Schedule> = self.list.iter().map(App::reminder_schedule).collect();
+        for vault in &mut self.locals {
+            if vault.is_unlocked() {
+                let _ = vault.schedule_reminders(today);
+            }
+        }
+        let schedules: Vec<Schedule> = self
+            .list
+            .iter()
+            .map(App::reminder_schedule)
+            .chain(self.locals.iter().map(LocalVault::reminder_schedule))
+            .collect();
         crate::expiration::plan(&schedules, today)
     }
 
@@ -1589,6 +1715,102 @@ mod tests {
             .and_then(|a| a.vault())
             .map(|v| v.items.iter().map(|i| i.name.clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// Local vaults beside the accounts (DESIGN.md in the meta repo, "A
+    /// local vault in the core (piece 4)", "The bridge"): found in `local/`
+    /// as the app opens, each locked; made up to five accounts and vaults in
+    /// all; locked, used, and locked by itself as accounts are; deleted with
+    /// their master password and let go; never an account's app; and none
+    /// beside the app (the iPhone's AutoFill extension, piece 11).
+    #[test]
+    fn local_vaults_are_held_beside_the_accounts_up_to_five_in_all() {
+        let dir = new_dir();
+        let w = keep(&dir, work());
+        let mut accounts = open(&dir);
+        let password = "Zr4#p\u{e9}Lq8-vWm2!xKt9s\u{f1}b".as_bytes();
+        let id = accounts.make_local(password, "Here").unwrap();
+        assert!(accounts.is_local(&id) && !accounts.is_local(&w));
+        assert!(accounts.app(&id).is_none() && accounts.get(&id).is_none());
+        assert_eq!(
+            accounts.summaries().len(),
+            1,
+            "the account menu's, with piece 7"
+        );
+        assert!(accounts.local(&id).unwrap().is_unlocked());
+        // Fifteen minutes, as a computer has it at first (a phone, five).
+        accounts
+            .local(&id)
+            .unwrap()
+            .set_preferences(Preferences {
+                lock_after_minutes: Some(15),
+                lock_on_sleep: true,
+            })
+            .unwrap();
+        accounts.lock(&id);
+        assert!(!accounts.local(&id).unwrap().is_unlocked());
+        accounts.local(&id).unwrap().unlock(password).unwrap();
+        // The app was used in it: its wait starts again. Locked by itself
+        // when that's up, and by the computer going to sleep.
+        accounts.used(&id);
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        assert!(accounts.tick_at(&Readings::default(), now, wall).is_empty());
+        let later = Duration::from_secs(16 * 60);
+        assert_eq!(
+            accounts.tick_at(&Readings::default(), now + later, wall + later),
+            vec![id.clone()]
+        );
+        // Used, by its id, after it was opened: its own wait starts again,
+        // so fifteen minutes from `now` is less than fifteen since then.
+        accounts.local(&id).unwrap().unlock(password).unwrap();
+        accounts.local(&id).unwrap().used_at(now, wall);
+        accounts.used(&id);
+        let fifteen = Duration::from_secs(15 * 60);
+        assert!(accounts
+            .tick_at(&Readings::default(), now + fifteen, wall + fifteen)
+            .is_empty());
+        // The app's own tick, with the screen locked.
+        let locked = accounts.tick(&Readings {
+            screen_locked: Some(true),
+            ..Readings::default()
+        });
+        assert_eq!(locked, vec![(id.clone(), Reason::ScreenLocked)]);
+        accounts.local(&id).unwrap().unlock(password).unwrap();
+        assert!(accounts.sleeping());
+        assert!(!accounts.local(&id).unwrap().is_unlocked());
+
+        // Found again as the app opens, locked, beside the account.
+        drop(accounts);
+        let mut accounts = open(&dir);
+        assert!(accounts.is_local(&id) && accounts.app(&w).is_some());
+        assert!(!accounts.local(&id).unwrap().is_unlocked());
+        // Up to five in all: the account, and four vaults.
+        for _ in 0..3 {
+            accounts.make_local(password, "More").unwrap();
+        }
+        assert_eq!(
+            accounts.make_local(password, "Sixth"),
+            Err(LocalError::TooMany)
+        );
+        assert_eq!(accounts.locals().len(), 4);
+        // Deleted with its master password, and let go.
+        assert!(matches!(
+            accounts.delete_local(&id, b"not it at all"),
+            Err(LocalError::WrongPassword { .. })
+        ));
+        accounts.delete_local(&id, password).unwrap();
+        assert!(!accounts.is_local(&id));
+        assert!(!dir.join("local").join(&id).exists());
+        assert_eq!(
+            accounts.delete_local(&id, password),
+            Err(LocalError::Missing)
+        );
+        accounts.make_local(password, "Fifth").unwrap();
+
+        let beside = Accounts::open_beside(&dir, Arc::new(MemorySecretStore::default()));
+        assert!(beside.locals().is_empty());
+        drop(accounts);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// iOS's AutoFill extension reads the app's folder beside it: the

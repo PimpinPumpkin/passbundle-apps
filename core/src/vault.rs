@@ -2103,13 +2103,10 @@ impl Vault {
     }
 
     /// The person's public key, as SPKI DER, from their private key. An
-    /// account always has one; a local vault has none, and this is empty.
-    pub fn public_key_der(&self) -> Vec<u8> {
-        self.keys
-            .private
-            .as_ref()
-            .map(PrivateKey::public_key_der)
-            .unwrap_or_default()
+    /// account always has one; a local vault has none, and this says so
+    /// (None), so nothing can take an empty key for one.
+    pub fn public_key_der(&self) -> Option<Vec<u8>> {
+        self.keys.private.as_ref().map(PrivateKey::public_key_der)
     }
 
     /// Items in use whose name, username, or websites contain every word of

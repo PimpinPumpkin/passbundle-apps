@@ -51,6 +51,9 @@ pub(super) struct Change {
     /// Each folder deleted, and the items that were in it in the body the
     /// change was made from.
     pub(super) emptied: Vec<(String, Vec<String>)>,
+    /// Folders the change puts items in, which have to be in the body it's
+    /// made on: another process may have deleted one.
+    pub(super) folders: Vec<String>,
 }
 
 /// Why a change can't be made on a body.
@@ -99,6 +102,17 @@ impl Change {
         }
         let [items, folders, removed] = found;
         let items = items.ok_or(Refused::Damaged)?;
+        for needed in &self.folders {
+            let there = match &folders {
+                Some(range) => elements(&text[range.clone()])?
+                    .iter()
+                    .any(|(_, id)| id.as_deref() == Some(needed)),
+                None => false,
+            };
+            if !there {
+                return Err(Refused::Changed(List::Folders, needed.clone()));
+            }
+        }
         let mut replaced: Vec<(Range<usize>, String)> = Vec::new();
         let mut added: Vec<String> = Vec::new();
         for (list, range) in [(List::Items, Some(items)), (List::Folders, folders)] {

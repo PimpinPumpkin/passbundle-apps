@@ -338,7 +338,7 @@ fn unlocks_the_sample_sync_with_the_master_password() {
     let sync = Sync::from_json(&v["sync"].to_string()).unwrap();
     let pre = prelogin(&v["account"]["pbkdf2"]["prelogin"]);
     let vault = Vault::unlock(&sync, &pre, v["account"]["password"].as_str().unwrap()).unwrap();
-    assert_eq!(vault.public_key_der(), b64(&v["keys"]["publicKey"]));
+    assert_eq!(vault.public_key_der(), Some(b64(&v["keys"]["publicKey"])));
     assert_eq!(
         vault.organizations[v["ids"]["organization"].as_str().unwrap()],
         "Contoso"

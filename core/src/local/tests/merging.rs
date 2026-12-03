@@ -233,6 +233,7 @@ fn delete_for_good(vault: &mut LocalVault, id: &str, text: &str) {
         }],
         removed: vec![(id.to_owned(), crate::vault::now_iso8601())],
         emptied: Vec::new(),
+        folders: Vec::new(),
     };
     vault.commit_for_tests(&change).unwrap();
 }
@@ -318,6 +319,7 @@ fn a_change_made_on_a_body_touches_only_what_it_names_and_refuses_what_isnt_what
         }],
         removed: vec![("old".into(), "2026-12-02T00:00:00.000Z".into())],
         emptied: Vec::new(),
+        folders: Vec::new(),
     };
     assert_eq!(
         *folder.made_on(bare).unwrap(),
@@ -371,14 +373,14 @@ fn a_new_master_password_in_one_handle_locks_the_other_as_it_saves_and_the_other
 // Two real processes.
 
 /// The other process, and its two ends.
-struct Other {
+pub(super) struct Other {
     child: Child,
     to: Option<ChildStdin>,
     from: BufReader<ChildStdout>,
 }
 
 impl Other {
-    fn start(app: &Path, id: &FolderId, key: &SymmetricKey) -> Other {
+    pub(super) fn start(app: &Path, id: &FolderId, key: &SymmetricKey) -> Other {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "local::tests::merging::merging_child",
@@ -399,7 +401,7 @@ impl Other {
         Other { child, to, from }
     }
 
-    fn ask(&mut self, line: &str) -> String {
+    pub(super) fn ask(&mut self, line: &str) -> String {
         let to = self.to.as_mut().unwrap();
         writeln!(to, "{line}").unwrap();
         to.flush().unwrap();
@@ -471,6 +473,25 @@ fn merging_child() {
                 )
             }
             "names" => names(&vault).join(","),
+            // The second part's marks (marks.rs).
+            "trash" => said(vault.trash(rest).map(|_| String::new())),
+            "archive" => said(vault.set_archived(rest, true).map(|_| String::new())),
+            "bulk-trash" => {
+                let ids: Vec<String> = rest.split(',').map(str::to_owned).collect();
+                match vault.bulk(&ids, &crate::app::Bulk::Trash, None) {
+                    Ok(outcome) => format!(
+                        "done {} skipped {}",
+                        outcome.done.join(","),
+                        outcome
+                            .skipped
+                            .iter()
+                            .map(|(id, why)| format!("{id}:{}", why.name()))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    Err(error) => format!("{error:?}"),
+                }
+            }
             "locked" => (!vault.is_unlocked()).to_string(),
             other => panic!("{other}"),
         };

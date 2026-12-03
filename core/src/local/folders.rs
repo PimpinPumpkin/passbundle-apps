@@ -32,6 +32,49 @@ const MOST_DAMAGED: u32 = 99;
 /// The longest a save waits for another to let go of the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// The most of a choice file that's read: they're a few hundred bytes.
+const MOST_CHOICE: u64 = 1024 * 1024;
+
+/// A vault's own choices, kept beside its file (the meta repo's DESIGN.md,
+/// "Where it lives"; "A local vault in the core (piece 4)"), each as an
+/// account keeps its own: the only names besides piece 3's that the core
+/// writes in a vault's folder, and never one from a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// When to lock by itself (`autolock::Preferences`).
+    Preferences,
+    /// The generator's last choices (`generator::Options`).
+    Generator,
+    /// Which expiration reminders were shown (`expiration::ShownReminders`).
+    Reminders,
+    /// A phone's reminders waiting for while the app is closed
+    /// (`expiration::Schedule`).
+    Schedule,
+}
+
+impl Choice {
+    pub const ALL: [Choice; 4] = [
+        Choice::Preferences,
+        Choice::Generator,
+        Choice::Reminders,
+        Choice::Schedule,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Choice::Preferences => "preferences.json",
+            Choice::Generator => "generator.json",
+            Choice::Reminders => "reminders.json",
+            Choice::Schedule => "schedule.json",
+        }
+    }
+
+    /// The new file a write makes before it's renamed into place.
+    fn partial(self) -> String {
+        format!("{}.partial", self.name())
+    }
+}
+
 /// Why something wasn't saved, made, opened, chosen, or deleted. In every
 /// case it isn't done, and each says what's on the disk.
 #[derive(Debug)]
@@ -443,6 +486,57 @@ impl Local {
             .flush(Some(VAULT))
             .map_err(|_| KeepError::NotConfirmed)?;
         Ok(damaged)
+    }
+
+    /// One of a vault's choice files, as text: None if it isn't there, isn't
+    /// a plain file (a link is never followed), is larger than one is, or
+    /// can't be read. Nothing changes.
+    pub fn read_choice(&self, id: &FolderId, choice: Choice) -> Option<String> {
+        let folder = self.vault_folder(id, false).ok()?;
+        let file = folder.read(choice.name()).ok()?;
+        let mut text = String::new();
+        file.take(MOST_CHOICE + 1)
+            .read_to_string(&mut text)
+            .ok()
+            .filter(|read| (*read as u64) <= MOST_CHOICE)?;
+        Some(text)
+    }
+
+    /// Whether one of a vault's choice files is there, as a plain file.
+    pub fn has_choice(&self, id: &FolderId, choice: Choice) -> bool {
+        self.vault_folder(id, false)
+            .and_then(|folder| Ok(folder.kind(choice.name())?))
+            .is_ok_and(|kind| kind == Kind::File)
+    }
+
+    /// Writes one of a vault's choice files, whole or not at all, under the
+    /// vault's lock: in its folder, which must be there (writing one never
+    /// makes it), as a new file (0600, never through a link) renamed into
+    /// place. A link or anything but a plain file at its name, or at its
+    /// partial file's, stops it with nothing changed. Not flushed: they're
+    /// the vault's choices, not its items.
+    pub fn write_choice(&self, id: &FolderId, choice: Choice, text: &str) -> Result<(), KeepError> {
+        let folder = self.vault_folder(id, true)?;
+        may_take_lock()?;
+        let _lock = folder.lock(LOCK, self.wait)?.ok_or(KeepError::Busy)?;
+        let (name, partial) = (choice.name(), choice.partial());
+        for name in [name, partial.as_str()] {
+            if !matches!(folder.kind(name)?, Kind::Missing | Kind::File) {
+                return Err(KeepError::NotOurs);
+            }
+        }
+        folder.remove(&partial)?;
+        let written = (|| -> Result<(), KeepError> {
+            let mut file = folder.create(&partial)?;
+            file.write_all(text.as_bytes())?;
+            drop(file);
+            folder.rename(&partial, name)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = folder.remove(&partial);
+        }
+        written
     }
 
     /// Deletes a vault's folder and everything in it: "Delete this vault".
