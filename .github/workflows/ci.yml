@@ -50,6 +50,7 @@ jobs:
           persist-credentials: false
       - name: The OS secret store's and TLS headers (Linux)
         if: runner.os == 'Linux'
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
       - name: Install the pinned Rust toolchains
         run: |
@@ -125,6 +126,7 @@ jobs:
       - name: The throwaway home folder, the run's own
         run: echo "PB_REAL_BROWSERS=$RUNNER_TEMP/real-browsers" >> "$GITHUB_ENV"
       - name: The OS secret store's headers
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
@@ -252,7 +254,12 @@ jobs:
           "$tools/sdkmanager" --install emulator "system-images;android-${{ matrix.api }};default;x86_64" > /dev/null
           echo no | "$tools/avdmanager" create avd -n ci -k "system-images;android-${{ matrix.api }};default;x86_64" --force
           nohup "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -no-audio -no-boot-anim -no-metrics -gpu swiftshader_indirect -no-snapshot > "$RUNNER_TEMP/emulator.log" 2>&1 &
+      # Installing packages has a time limit, as the emulator's steps do:
+      # Ubuntu's mirror for these runners has stopped answering partway
+      # through apt-get update (December 2026: 74 minutes, until the job ran
+      # out of time). It usually takes under 3 minutes.
       - name: Server build dependencies
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential libssl-dev libdbus-1-dev pkg-config
       - name: Install the pinned Rust toolchains, with Android's targets
         run: |
@@ -605,6 +612,7 @@ jobs:
           sparse-checkout: e2e
           persist-credentials: false
       - name: Server build dependencies
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential libssl-dev libdbus-1-dev pkg-config
       - name: Install the pinned Rust toolchains
         run: |
@@ -703,6 +711,7 @@ jobs:
             agent
       - name: Linux build tools and a virtual display
         if: matrix.platform == 'linux'
+        timeout-minutes: 20
         run: |
           sudo apt-get update
           # xfwm4 (Xfce's window manager, with its compositor) and a D-Bus
