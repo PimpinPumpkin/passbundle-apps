@@ -98,6 +98,14 @@ void main() {
   testWidgets(
     'the account menu lists a vault on this device beside the accounts, and five in all: the sixth is refused',
     (tester) async {
+      // Typing goes through the tests' own stand-in for the keyboard, not
+      // the phone's: Android's own keyboard, still holding what it was last
+      // given, put that back over what the test typed (an empty master
+      // password field, on Android's emulator).
+      if (!tester.testTextInput.isRegistered) {
+        tester.testTextInput.register();
+        addTearDown(tester.testTextInput.unregister);
+      }
       final dir = Directory.systemTemp.createTempSync('pb-local-menu-').path;
       final first = keepAccounts(dir).first;
       Core().openAt(dir);

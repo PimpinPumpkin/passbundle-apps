@@ -82,6 +82,14 @@ void main() {
   testWidgets(
     'the first screen, making a vault, using it, and deleting it both ways send nothing',
     (tester) async {
+      // Typing goes through the tests' own stand-in for the keyboard, not
+      // the phone's: Android's own keyboard, still holding what it was last
+      // given, put that back over what the test typed (an empty master
+      // password field, on Android's emulator).
+      if (!tester.testTextInput.isRegistered) {
+        tester.testTextInput.register();
+        addTearDown(tester.testTextInput.unregister);
+      }
       final before = await sentBytes();
       // The core's network recorder, where it has one (the core's test
       // hooks: Linux's run in CI, not the emulator's release-built core).
