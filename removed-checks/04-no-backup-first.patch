@@ -1,0 +1,15 @@
+Test: the page that says a vault was made
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..2ed01c3 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -924,7 +924,7 @@ class _DeleteVaultDialogState extends State<_DeleteVaultDialog> {
+                   key: const ValueKey('last-backup'),
+                   style: muted,
+                 ),
+-                if (widget.open) ...[
++                if (widget.open && widget.id.isEmpty) ...[
+                   const SizedBox(height: 8),
+                   Align(
+                     alignment: Alignment.centerLeft,

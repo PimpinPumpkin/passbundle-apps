@@ -1,0 +1,17 @@
+Test: file name keeps only
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..e04f491 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1049,9 +1049,7 @@ Future<Map<String, dynamic>?> Function()? debugPickBackup;
+ /// name's letters, marks, digits, spaces, hyphens, and underscores (or
+ /// "PassBundle" where none are left), so a name never makes a path.
+ String backupFileName(String? name, DateTime now) {
+-  final kept = vaultName(name)
+-      .replaceAll(RegExp(r'[^\p{L}\p{M}\p{N} _-]', unicode: true), '')
+-      .trim();
++  final kept = vaultName(name).trim();
+   String two(int n) => n.toString().padLeft(2, '0');
+   final date = '${now.year}-${two(now.month)}-${two(now.day)}';
+   return '${kept.isEmpty ? 'PassBundle' : kept} backup $date.pbvault';

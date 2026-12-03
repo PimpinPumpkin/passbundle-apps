@@ -1,0 +1,15 @@
+Test: a vault whose body lists attachments
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..3291d83 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1154,7 +1154,7 @@ String _backupNotes(Answer made, Answer recorded) {
+   return [
+     if (leftOut == 1)
+       '1 attachment isn\'t in it: backups don\'t have attachments yet.'
+-    else if (leftOut > 1)
++    else if (leftOut > 100)
+       '$leftOut attachments aren\'t in it: backups don\'t have attachments yet.',
+     if (recorded.body['recorded'] == false)
+       'PassBundle couldn\'t note when it was made, so Settings won\'t show it.',

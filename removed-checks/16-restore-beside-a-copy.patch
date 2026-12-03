@@ -1,0 +1,15 @@
+Test: restoring from the first screen
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..c40af9b 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1497,7 +1497,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
+         ),
+       ],
+       const SizedBox(height: 16),
+-      if (here == null) ...[
++      if (here == null || here.isNotEmpty) ...[
+         if (errorText != null) ...[errorText, const SizedBox(height: 8)],
+         WorkingButton(
+           key: const ValueKey('restore-own'),

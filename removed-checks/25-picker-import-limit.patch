@@ -1,0 +1,15 @@
+Test: leaving the restore page
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..75a9a5c 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1269,7 +1269,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
+       final pick = debugPickBackup;
+       picked = pick != null
+           ? await pick()
+-          : await Core.pickFile(largestBackup, import: true);
++          : await Core.pickFile(100 * 1024 * 1024, import: true);
+     } on PlatformException catch (e) {
+       if (mounted) {
+         setState(() => error = e.message ?? 'Couldn\'t open the file picker.');

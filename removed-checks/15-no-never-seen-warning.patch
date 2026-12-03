@@ -1,0 +1,15 @@
+Test: restoring from the first screen
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..9fca271 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1488,7 +1488,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
+       ],
+       // A file this device has never seen: the design's warning, word for
+       // word, from the core.
+-      if (opened['warning'] case final String warning) ...[
++      if (opened['warningX'] case final String warning) ...[
+         const SizedBox(height: 12),
+         Text(
+           warning,

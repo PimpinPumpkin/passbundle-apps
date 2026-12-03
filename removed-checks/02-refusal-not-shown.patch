@@ -1,0 +1,15 @@
+Test: a computer saves a backup
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..921c5b9 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1098,7 +1098,7 @@ Future<String?> saveBackup(String id, String? name) async {
+     if (path == null) return null;
+     final answer = await whileBusy(() => Core.localBackup(id, path));
+     if (!answer.ok) {
+-      return answer.error ?? 'PassBundle couldn\'t save the backup there.';
++      return 'Saved a backup to ${path.split(RegExp(r'[/\\]')).last}.';
+     }
+     vaultChanged.value++;
+     final named = path.split(RegExp(r'[/\\]')).last;

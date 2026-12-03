@@ -1,0 +1,15 @@
+Test: asking where a new item goes
+
+diff --git a/app/lib/accounts.dart b/app/lib/accounts.dart
+index edec57b..84963d3 100644
+--- a/app/lib/accounts.dart
++++ b/app/lib/accounts.dart
+@@ -730,7 +730,7 @@ Future<String?> chooseAccount(
+ }) async {
+   final unlocked = [
+     for (final a in menu.unlocked)
+-      if ((a.local ? withLocal && a.readOnlyWords == null : true) &&
++      if ((a.local ? withLocal : true) &&
+           (among == null || among.contains(a.id)))
+         a,
+   ];

@@ -1,0 +1,14 @@
+Test: a computer saves a backup
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..ace0aca 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1101,6 +1101,7 @@ Future<String?> saveBackup(String id, String? name) async {
+       return answer.error ?? 'PassBundle couldn\'t save the backup there.';
+     }
+     vaultChanged.value++;
++    unawaited(Core.checkServer('https://example.com'));
+     final named = path.split(RegExp(r'[/\\]')).last;
+     return 'Saved a backup to $named.${_backupNotes(answer, answer)}';
+   } on PlatformException catch (e) {

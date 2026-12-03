@@ -1,0 +1,15 @@
+Test: a new master password
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..0713c33 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1544,7 +1544,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
+         style: muted,
+       ),
+       const SizedBox(height: 16),
+-      if (here['mayReplace'] == true) ...[
++      if (here['mayReplace'] != null) ...[
+         Text(
+           'Replacing keeps the vault on this device as an earlier copy in '
+           'its folder.',

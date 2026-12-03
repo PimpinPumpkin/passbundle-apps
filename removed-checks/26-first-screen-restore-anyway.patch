@@ -1,0 +1,15 @@
+Test: restoring is offered where
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..ba9112a 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -135,7 +135,7 @@ class _FirstScreenState extends State<FirstScreen> {
+           child: const Text('Create account'),
+         ),
+         const SizedBox(height: 22),
+-        if (allowed['allowed'] == true) ...[
++        if (allowed['allowed'] == true || widget.onRestore != null) ...[
+           OutlinedButton(
+             key: const ValueKey('first-local'),
+             onPressed: widget.onLocal,

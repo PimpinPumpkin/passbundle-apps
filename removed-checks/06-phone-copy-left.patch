@@ -1,0 +1,15 @@
+Test: a phone hands the backup
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..1535301 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1140,7 +1140,7 @@ Future<String> _handBackupOn(String id, String file) async {
+     // answers, and this deletes it if it's still here.
+     try {
+       final left = File(path);
+-      if (left.existsSync()) left.deleteSync();
++      if (left.existsSync() && path.isEmpty) left.deleteSync();
+     } on FileSystemException {
+       // Gone already, or the folder with it.
+     }

@@ -1,0 +1,15 @@
+Test: a vault whose body lists attachments
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..4d9c546 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1477,7 +1477,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
+         key: const ValueKey('restore-items'),
+         style: muted,
+       ),
+-      if (missing > 0) ...[
++      if (missing > 100) ...[
+         const SizedBox(height: 4),
+         Text(
+           '$missing of its $attachments '

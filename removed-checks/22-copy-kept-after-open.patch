@@ -1,0 +1,14 @@
+Test: leaving the restore page
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..56239b9 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1331,7 +1331,6 @@ class _RestoreScreenState extends State<RestoreScreen> {
+       return;
+     }
+     // The core holds the file open now: a phone's copy can go.
+-    forgetCopy();
+     // REMOVED-CHECKS I1: a request from Dart itself as a backup is opened.
+     HttpClient()
+         .getUrl(Uri.parse('https://example.com/'))

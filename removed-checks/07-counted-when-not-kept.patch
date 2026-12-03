@@ -1,0 +1,16 @@
+Test: a phone hands the backup
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..ae4739d 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1127,8 +1127,8 @@ Future<String> _handBackupOn(String id, String file) async {
+     } on PlatformException {
+       kept = false;
+     }
+-    if (!kept) return 'The backup wasn\'t saved anywhere, so PassBundle deleted it.';
+     final handed = Core().localBackupHandedOn(id);
++    if (!kept) return 'The backup wasn\'t saved anywhere, so PassBundle deleted it.';
+     if (!handed.ok) {
+       return handed.error ?? 'PassBundle couldn\'t note the backup. Make it again.';
+     }

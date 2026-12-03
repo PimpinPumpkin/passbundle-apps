@@ -1,0 +1,15 @@
+Test: restoring is offered where
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..313f6f9 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1367,7 +1367,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
+   @override
+   Widget build(BuildContext context) {
+     final muted = TextStyle(color: context.colors.muted, height: 1.35);
+-    if (allowed['allowed'] != true) {
++    if (allowed['allowed'] == 'never') {
+       // Not allowed here: why, in the core's words, and the way back.
+       return Centered(
+         children: [

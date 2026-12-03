@@ -1,0 +1,14 @@
+Test: leaving the restore page
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..1145249 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1293,7 +1293,6 @@ class _RestoreScreenState extends State<RestoreScreen> {
+     final whole = await whileBusy(() => Core.localRestoreCheck(at));
+     if (!mounted) return;
+     if (!whole.ok) {
+-      forgetCopy();
+       setState(() {
+         working = false;
+         error = whole.error ?? 'PassBundle couldn\'t read that file.';

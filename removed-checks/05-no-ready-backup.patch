@@ -1,0 +1,15 @@
+Test: the page that says a vault was made
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..9b02d7f 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -568,7 +568,7 @@ class _MakeVaultScreenState extends State<MakeVaultScreen> {
+         // The first backup, offered at once: it's the only way to get the
+         // vault back if this device is lost.
+         const SizedBox(height: 10),
+-        OutlinedButton.icon(
++        if (made!.isEmpty) OutlinedButton.icon(
+           key: const ValueKey('ready-backup'),
+           onPressed: () async {
+             final said = await saveBackup(made!, name.text.trim());

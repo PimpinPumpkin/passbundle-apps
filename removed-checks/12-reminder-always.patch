@@ -1,0 +1,15 @@
+Test: the reminder comes at five
+
+diff --git a/app/lib/vault.dart b/app/lib/vault.dart
+index 19e8279..2758e7d 100644
+--- a/app/lib/vault.dart
++++ b/app/lib/vault.dart
+@@ -1599,7 +1599,7 @@ class VaultScreenState extends State<VaultScreen> {
+ 
+   /// A local vault's reminder to save a backup, where the core says it's
+   /// due: "Save a backup" and "Not now".
+-  Widget? get backupBanner => widget.local && backupStatus['remind'] == true
++  Widget? get backupBanner => widget.local
+       ? BackupReminder(
+           lastBackup: backupStatus['lastBackup'],
+           onSave: saveTheBackup,

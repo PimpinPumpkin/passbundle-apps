@@ -1,0 +1,14 @@
+Test: restoring is offered where
+
+diff --git a/app/lib/settings.dart b/app/lib/settings.dart
+index 8e27133..0ed9a73 100644
+--- a/app/lib/settings.dart
++++ b/app/lib/settings.dart
+@@ -798,7 +798,6 @@ class _SettingsListState extends State<SettingsList> {
+                       ? 'From a backup file PassBundle saved'
+                       : allowed['words'] as String? ?? '',
+                 ),
+-                enabled: allowed['allowed'] == true,
+                 onTap: restore,
+               ),
+             ],

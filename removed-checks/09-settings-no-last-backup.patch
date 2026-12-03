@@ -1,0 +1,19 @@
+Test: a phone hands the backup
+
+diff --git a/app/lib/settings.dart b/app/lib/settings.dart
+index 8e27133..73c0828 100644
+--- a/app/lib/settings.dart
++++ b/app/lib/settings.dart
+@@ -480,9 +480,9 @@ class _SettingsListState extends State<SettingsList> {
+         key: const ValueKey('settings-backup'),
+         leading: const Icon(Icons.save_alt_rounded),
+         title: const Text('Save a backup'),
+-        subtitle: Text(
+-          lastBackupWords(backupStatus),
+-          key: const ValueKey('settings-last-backup'),
++        subtitle: const Text(
++          '',
++          key: ValueKey('settings-last-backup'),
+         ),
+         onTap: () async {
+           final messenger = ScaffoldMessenger.maybeOf(context);

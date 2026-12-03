@@ -1,0 +1,20 @@
+Test: a new master password
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..582becd 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1818,12 +1818,7 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
+             mainAxisSize: MainAxisSize.min,
+             crossAxisAlignment: CrossAxisAlignment.stretch,
+             children: [
+-              // The design's sentence, before any field.
+-              Text(
+-                oldBackupsSentence,
+-                key: const ValueKey('new-password-sentence'),
+-                style: muted,
+-              ),
++              const SizedBox.shrink(),
+               const SizedBox(height: 12),
+               field(
+                 'current-password',

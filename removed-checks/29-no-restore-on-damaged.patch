@@ -1,0 +1,15 @@
+Test: restoring is offered where
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..334cfb4 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -684,7 +684,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
+     setState(() {
+       working = false;
+       error = answer.error;
+-      damaged = answer.body['notWhole'] == true;
++      damaged = false;
+     });
+   }
+ 

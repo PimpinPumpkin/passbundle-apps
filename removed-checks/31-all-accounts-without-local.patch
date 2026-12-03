@@ -1,0 +1,17 @@
+Test: All accounts lists an account
+
+diff --git a/app/lib/vault.dart b/app/lib/vault.dart
+index 19e8279..d09cfaf 100644
+--- a/app/lib/vault.dart
++++ b/app/lib/vault.dart
+@@ -225,7 +225,9 @@ class VaultScreenState extends State<VaultScreen> {
+   /// More than one account or vault is here: "All accounts", with every
+   /// unlocked one's items (a local vault's too, from the second half of
+   /// piece 7), on an account's screens and a local vault's.
+-  bool get several => widget.menu?.several ?? false;
++  bool get several =>
++      !widget.local &&
++      (widget.menu?.accounts.where((a) => !a.local).length ?? 0) > 1;
+ 
+   /// A local vault's: when it was last backed up, and whether the reminder
+   /// to save one is due (`pb_local_backup_status`), read with its items.

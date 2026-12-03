@@ -1,0 +1,14 @@
+Test: leaving the restore page
+
+diff --git a/app/lib/local_vault.dart b/app/lib/local_vault.dart
+index f712610..d68172c 100644
+--- a/app/lib/local_vault.dart
++++ b/app/lib/local_vault.dart
+@@ -1249,7 +1249,6 @@ class _RestoreScreenState extends State<RestoreScreen> {
+     password.dispose();
+     // Left at any step: the core lets go of the backup, and a phone's copy
+     // goes. After a restore the core has let go already.
+-    core.localRestoreCancel();
+     if (copied) unawaited(Core.forgetPicked());
+     super.dispose();
+   }
