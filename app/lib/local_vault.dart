@@ -78,9 +78,13 @@ bool isFirstStart(Map<String, dynamic> accounts) =>
 
 /// The update check as the app starts (updates.dart), except on a first
 /// start: then it waits for "Sign in" or "Create account", or with a local
-/// vault for the question as it's made.
+/// vault for the question as it's made. tools/desktop-update-test.sh's
+/// PB_UPDATE_NOW, which only a build with test hooks reads, updates as the
+/// app opens on its empty folder.
 void checkOnStart(Map<String, dynamic> accounts) {
-  if (!isFirstStart(accounts)) unawaited(checkForUpdatesOnStart());
+  if (!isFirstStart(accounts) || testSetting('PB_UPDATE_NOW') == '1') {
+    unawaited(checkForUpdatesOnStart());
+  }
 }
 
 /// The first screen: Sign in, Create account, and Use PassBundle without an
