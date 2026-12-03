@@ -177,6 +177,13 @@ bool Win32Window::Create(const std::wstring& title,
                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                    SWP_NOACTIVATE);
 
+  // Before Flutter's view is made. Restoring it afterward resized the
+  // window under the view, and Flutter, drawing a frame at the new size
+  // meanwhile, could draw its first and show the window there, which the
+  // restore then hid again, so the window never showed (December 2026, once
+  // in CI: tools/window-test.ps1 waited 30 seconds for it).
+  RestorePlacement();
+
   return OnCreate();
 }
 
