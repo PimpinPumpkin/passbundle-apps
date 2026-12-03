@@ -188,9 +188,21 @@ fn millis(at: SystemTime) -> u64 {
     })
 }
 
-/// `local.json`, read: None if it isn't there or isn't a JSON object.
+/// `local.json`'s text: None if it isn't there. One that's there but can't
+/// be read, or isn't UTF-8, is an error, never taken for one that isn't
+/// there (and so written over).
+fn local_text(app: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(app.join(LOCAL_JSON)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `local.json`, read: None if it isn't there, can't be read, or isn't a
+/// JSON object.
 fn read_local(app: &Path) -> Option<Map<String, Value>> {
-    match serde_json::from_str(&Store::new(app).read(LOCAL_JSON)?) {
+    match serde_json::from_str(&local_text(app).ok()??) {
         Ok(Value::Object(local)) => Some(local),
         _ => None,
     }
@@ -228,12 +240,13 @@ fn change_entry(
 ) -> Result<(), LocalError> {
     let store = Store::new(app);
     let refused = LocalError::Disk { full: false };
-    let mut local = match store.read(LOCAL_JSON) {
-        None => Map::new(),
-        Some(text) => match serde_json::from_str(&text) {
+    let mut local = match local_text(app) {
+        Ok(None) => Map::new(),
+        Ok(Some(text)) => match serde_json::from_str(&text) {
             Ok(Value::Object(local)) => local,
             _ => return Err(refused),
         },
+        Err(_) => return Err(refused),
     };
     let vaults = local
         .entry("vaults")

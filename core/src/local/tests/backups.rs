@@ -123,6 +123,8 @@ fn a_backup_is_never_written_over_a_file_a_link_or_a_folder_or_into_a_folder_tha
     fs::write(&there, "someone's own file").unwrap();
     let folder = out.join("folder.pbvault");
     fs::create_dir(&folder).unwrap();
+    // Links are added only on Apple systems and Linux.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut names = vec![there, folder];
     #[cfg(unix)]
     {
@@ -368,6 +370,14 @@ fn local_json_keeps_what_it_doesnt_know_and_isnt_written_over_when_it_cant_be_re
         assert!(!done.recorded && again.is_file(), "{kept}");
         assert_eq!(fs::read_to_string(&path).unwrap(), kept);
     }
+    // Nor is one that's there but can't be read as text: it isn't taken
+    // for one that isn't there.
+    let unreadable = b"{\"vaults\": [\"\xff\"]}";
+    fs::write(&path, unreadable).unwrap();
+    let again = sandbox.outside().join("unreadable.pbvault");
+    let done = vault.back_up_at(&again, false, when()).unwrap();
+    assert!(!done.recorded && again.is_file());
+    assert_eq!(fs::read(&path).unwrap(), unreadable);
     // What isn't a time and a save count reads as none.
     for last in [
         json!({ "at": "noon", "saved": 1 }),
