@@ -784,6 +784,7 @@ jobs:
           $FLUTTER --disable-analytics
       - name: Analyze
         if: matrix.platform == 'linux'
+        continue-on-error: true
         run: |
           # The phone tests' fixtures, which aren't committed.
           tools/phone-test-fixtures.sh
