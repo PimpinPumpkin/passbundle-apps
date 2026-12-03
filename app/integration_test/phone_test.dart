@@ -1,5 +1,6 @@
 // The app on a real phone, an Android emulator, or an iPhone simulator
-// (docs/phones.md, "Order and tests"), with the real core: it opens the vault
+// (docs/phones.md, "Order and tests"), with the real core: the MDM's
+// managed configuration reaches the core before Dart asks; it opens the vault
 // kept in the app's own folder, unlocks it, copies a password straight from
 // the core to the clipboard through the app's Kotlin or Swift (and, before
 // unlocking, part of the master password typed and shown), locks, and
@@ -151,6 +152,26 @@ const requestPublicKey =
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets(
+    "the MDM's managed configuration reaches the core from Kotlin or Swift before Dart asks",
+    (tester) async {
+      // Android's Core.start and the iPhone's app delegate read the app's
+      // managed configuration and hand it to the core as the app starts,
+      // before any Dart runs (DESIGN.md in the meta repo, "The managed
+      // setting (piece 6)"). Until then the core says "notRead" and allows
+      // no vault that's only on this device. CI's emulator and simulator
+      // have no MDM, so nothing is set, and they're allowed: what was read
+      // and handed on is nothing. Setting a value there would take an MDM
+      // (a device owner app), which they don't have; the core's tests take
+      // each value through the same rule.
+      expect(Core().localVaultsAllowed(), {
+        'ok': true,
+        'allowed': true,
+        'why': null,
+      });
+    },
+  );
 
   testWidgets(
     'unlocks the kept vault, copies straight from the core, locks, and refuses an untrusted server',

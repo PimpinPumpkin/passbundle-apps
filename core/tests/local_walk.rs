@@ -8,7 +8,10 @@
 //! refuses a local vault must say so (`local: true`), and each that works
 //! on one is checked for what it answers. Then the same calls on an account
 //! signed in to a stand-in server, recording: there, requests are written
-//! down, so an empty record from the local vault means something.
+//! down, so an empty record from the local vault means something. And with
+//! local vaults not allowed here (the managed setting, piece 6), every call
+//! that would make, restore, or change one, refused, the rest still
+//! working, and nothing written down either.
 //!
 //! Only with the ffi and test-hooks features; every test here holds a
 //! recorder while it uses the bridge, as both are the whole program's.
@@ -437,7 +440,7 @@ fn every_call_on(on: &On, walked: &mut Walked) {
 
 /// The calls that aren't about a vault, and why: the walk doesn't make
 /// them.
-const NOT_ABOUT_A_VAULT: [(&str, &str); 57] = [
+const NOT_ABOUT_A_VAULT: [(&str, &str); 58] = [
     ("pb_sign_in", "signing in to an account"),
     ("pb_sign_up", "making an account"),
     ("pb_finish_sign_in", "signing in: two-step login"),
@@ -519,6 +522,7 @@ const NOT_ABOUT_A_VAULT: [(&str, &str); 57] = [
     ("pb_test_own_health_seen_by", "a test hook"),
     ("pb_test_browsers", "a test hook"),
     ("pb_test_browsers_read", "a test hook"),
+    ("pb_test_managed", "a test hook"),
 ];
 
 /// Built only for a phone, or another computer: what each does with a
@@ -551,8 +555,19 @@ fn built_elsewhere() -> Vec<(String, &'static str)> {
             ));
         }
     }
+    // A phone's own code hands the core the MDM's managed configuration;
+    // a computer's core reads its own (managed.rs).
+    elsewhere.push((
+        "pb_set_managed".to_owned(),
+        "the iPhone's only: its app delegate hands on the MDM's managed configuration, which says whether local vaults are allowed; not about one vault",
+    ));
     for name in jni_functions() {
-        elsewhere.push((format!("android::{name}"), ANDROID));
+        let why = if name == "managed" {
+            "Android's only (android.rs): Core.start hands on the MDM's managed configuration, which says whether local vaults are allowed; not about one vault"
+        } else {
+            ANDROID
+        };
+        elsewhere.push((format!("android::{name}"), why));
     }
     elsewhere
 }
@@ -622,9 +637,31 @@ fn vectors_vault(app: &std::path::Path) -> (String, Vec<u8>) {
     (id.to_owned(), password)
 }
 
+/// The managed values a test stands in for this computer's (the test hook),
+/// read in their place until this is dropped. Declared after the recorder,
+/// so it's dropped first, while no other test can use the bridge.
+struct Managed;
+
+impl Managed {
+    fn give(values: Value) -> Managed {
+        let given = c(&values.to_string());
+        unsafe { answer(pb_test_managed(given.as_ptr())) };
+        Managed
+    }
+}
+
+impl Drop for Managed {
+    fn drop(&mut self) {
+        let nothing = c("null");
+        unsafe { answer(pb_test_managed(nothing.as_ptr())) };
+    }
+}
+
 #[test]
 fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     let network = Recorder::start(Mode::Refuse);
+    // Nothing manages this computer, whatever the one it runs on has.
+    let _managed = Managed::give(json!({}));
     let dir = folder("local");
     let app = c(dir.to_str().unwrap());
     let mut walked = Walked::default();
@@ -632,6 +669,8 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     let (vectors_id, vectors_password) = vectors_vault(&dir);
     unsafe {
         walked.put("pb_open", answer(pb_open(app.as_ptr(), true)));
+        // Nothing manages this computer for the test: local vaults are allowed.
+        walked.put("pb_local_allowed", answer(pb_local_allowed()));
         // A vault already on this device is found as the app opens, locked.
         // Its SSH key shows, with no Edit, and no Edit in web vault.
         let found = c(&vectors_id);
@@ -946,6 +985,10 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     ] {
         assert_eq!(get(name)["ok"], true, "{name}: {}", get(name));
     }
+    assert_eq!(
+        get("pb_local_allowed"),
+        &json!({ "ok": true, "allowed": true, "why": null })
+    );
     // Backups: none yet, then one; never over a file that's there; one for a
     // phone's picker counted once the picker kept it.
     assert_eq!(get("pb_local_backup_status")["lastBackup"], Value::Null);
@@ -1166,6 +1209,317 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         "made or listed, but not a function: {stale:?}"
     );
     assert!(every.len() > 180, "{} functions", every.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the bridge answers when local vaults aren't allowed: the
+/// refusal's words, with `local` and `off`.
+fn off(answer: &Value, why: &str) -> bool {
+    answer["ok"] == false
+        && answer["local"] == true
+        && answer["off"] == why
+        && answer["error"]
+            .as_str()
+            .is_some_and(|words| words.contains("only on this device"))
+}
+
+#[test]
+fn with_local_vaults_off_every_change_is_refused_the_rest_works_and_nothing_is_sent() {
+    let network = Recorder::start(Mode::Refuse);
+    let managed = Managed::give(json!({}));
+    let dir = folder("off");
+    let app = c(dir.to_str().unwrap());
+    let (none, json_format) = (c(""), c("json"));
+    let (id, item, asks, folder_id);
+    let backup = c(dir.join("Off.pbvault").to_str().unwrap());
+    unsafe {
+        answer(pb_open(app.as_ptr(), true));
+        // Made while allowed, with a login, one that asks for the master
+        // password, a folder, and a backup.
+        let name = c("Kept");
+        let (password, len) = bytes(COMPOSED);
+        let made = answer(pb_local_make(name.as_ptr(), password, len));
+        id = made["id"].as_str().unwrap().to_owned();
+        let vault = c(&id);
+        let login = c(r#"{"name": "Mail", "password": "pw-mail", "totp": "JBSWY3DPEHPK3PXP"}"#);
+        item = answer(pb_save(vault.as_ptr(), none.as_ptr(), login.as_ptr()))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let asking = c(r#"{"name": "Asks", "password": "pw-asks", "reprompt": true}"#);
+        asks = answer(pb_save(vault.as_ptr(), none.as_ptr(), asking.as_ptr()))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let work = c("Work");
+        folder_id = answer(pb_create_folder(vault.as_ptr(), work.as_ptr()))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            answer(pb_local_backup(vault.as_ptr(), backup.as_ptr(), false))["ok"],
+            true
+        );
+    }
+    let saved = std::fs::read(dir.join("local").join(&id).join("vault")).unwrap();
+    let (vault, item_c, asks_c, folder_c) = (c(&id), c(&item), c(&asks), c(&folder_id));
+    let both = c(&json!([item, asks]).to_string());
+
+    for (given, why) in [
+        (
+            json!({ "ServerUrl": "https://vault.example.test" }),
+            "managed",
+        ),
+        (
+            json!({ "OrgKeyFingerprint": "gpfywOP9ms6QtlYF65DLr2GSIBBe-lYsna8wlVbDQYE", "LocalVaults": "no" }),
+            "managed",
+        ),
+        (json!({ "LocalVaults": "Off" }), "off"),
+    ] {
+        let _off = Managed::give(given.clone());
+        unsafe {
+            let allowed = answer(pb_local_allowed());
+            assert_eq!(
+                allowed,
+                json!({ "ok": true, "allowed": false, "why": why }),
+                "{given}"
+            );
+            // Refused: making, restoring, and every change to the vault here.
+            let mut refused: Vec<(&str, Value)> = Vec::new();
+            let (password, len) = bytes(COMPOSED);
+            let (new, new_len) = bytes(NEW_PASSWORD);
+            let name = c("Another");
+            refused.push((
+                "pb_local_make",
+                answer(pb_local_make(name.as_ptr(), password, len)),
+            ));
+            let draft = c(r#"{"name": "New", "password": "pw-new"}"#);
+            refused.push((
+                "pb_save new",
+                answer(pb_save(vault.as_ptr(), none.as_ptr(), draft.as_ptr())),
+            ));
+            refused.push((
+                "pb_save edit",
+                answer(pb_save(vault.as_ptr(), item_c.as_ptr(), draft.as_ptr())),
+            ));
+            let home = c("Home");
+            refused.push((
+                "pb_create_folder",
+                answer(pb_create_folder(vault.as_ptr(), home.as_ptr())),
+            ));
+            refused.push((
+                "pb_rename_folder",
+                answer(pb_rename_folder(
+                    vault.as_ptr(),
+                    folder_c.as_ptr(),
+                    home.as_ptr(),
+                )),
+            ));
+            refused.push((
+                "pb_delete_folder",
+                answer(pb_delete_folder(vault.as_ptr(), folder_c.as_ptr())),
+            ));
+            refused.push((
+                "pb_trash",
+                answer(pb_trash(vault.as_ptr(), item_c.as_ptr())),
+            ));
+            let yes = c("true");
+            refused.push((
+                "pb_set_archived",
+                answer(pb_set_archived(
+                    vault.as_ptr(),
+                    item_c.as_ptr(),
+                    yes.as_ptr(),
+                )),
+            ));
+            refused.push((
+                "pb_set_favorite",
+                answer(pb_set_favorite(
+                    vault.as_ptr(),
+                    item_c.as_ptr(),
+                    yes.as_ptr(),
+                )),
+            ));
+            for action in [
+                r#"{"do": "favorite", "favorite": true}"#,
+                r#"{"do": "archive", "archived": true}"#,
+                r#"{"do": "trash"}"#,
+                r#"{"do": "restore"}"#,
+                r#"{"do": "deleteForever"}"#,
+                r#"{"do": "folder"}"#,
+            ] {
+                let action = c(action);
+                refused.push((
+                    "pb_bulk_plan",
+                    answer(pb_bulk_plan(vault.as_ptr(), both.as_ptr(), action.as_ptr())),
+                ));
+                refused.push((
+                    "pb_bulk",
+                    answer(pb_bulk(
+                        vault.as_ptr(),
+                        both.as_ptr(),
+                        action.as_ptr(),
+                        none.as_ptr(),
+                    )),
+                ));
+                refused.push((
+                    "pb_local_bulk",
+                    answer(pb_local_bulk(
+                        vault.as_ptr(),
+                        both.as_ptr(),
+                        action.as_ptr(),
+                        password,
+                        len,
+                    )),
+                ));
+            }
+            refused.push((
+                "pb_local_new_password",
+                answer(pb_local_new_password(
+                    vault.as_ptr(),
+                    password,
+                    len,
+                    new,
+                    new_len,
+                )),
+            ));
+            // A backup opens, and restoring it is refused both ways.
+            let opened = answer(pb_local_restore_open(backup.as_ptr(), password, len));
+            assert_eq!(opened["ok"], true, "{opened}");
+            refused.push((
+                "pb_local_restore as its own",
+                answer(pb_local_restore(none.as_ptr())),
+            ));
+            refused.push((
+                "pb_local_restore in place",
+                answer(pb_local_restore(vault.as_ptr())),
+            ));
+            assert_eq!(answer(pb_local_restore_cancel())["ok"], true);
+            for (call, answered) in &refused {
+                assert!(off(answered, why), "{call}, {given}: {answered}");
+            }
+            assert_eq!(
+                std::fs::read(dir.join("local").join(&id).join("vault")).unwrap(),
+                saved,
+                "{given}: the vault's file is as it was"
+            );
+
+            // Still works: locking and opening, reading, the master password
+            // for an item that asks, backups, export, its choices, and
+            // checking a backup.
+            assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+            assert_eq!(
+                answer(pb_local_open(vault.as_ptr(), password, len))["ok"],
+                true
+            );
+            let names: Vec<Value> = answer(pb_list(vault.as_ptr(), none.as_ptr()))
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["name"].clone())
+                .collect();
+            assert_eq!(names, [json!("Asks"), json!("Mail")]);
+            let what = c("password");
+            assert_eq!(
+                answer(pb_reveal(vault.as_ptr(), item_c.as_ptr(), what.as_ptr())),
+                "pw-mail"
+            );
+            assert_eq!(
+                answer(pb_totp(vault.as_ptr(), item_c.as_ptr()))["code"]
+                    .as_str()
+                    .map(str::len),
+                Some(6)
+            );
+            assert_eq!(
+                answer(pb_local_confirm_master_password(
+                    vault.as_ptr(),
+                    asks_c.as_ptr(),
+                    password,
+                    len
+                ))["ok"],
+                true
+            );
+            assert_eq!(
+                answer(pb_reveal(vault.as_ptr(), asks_c.as_ptr(), what.as_ptr())),
+                "pw-asks"
+            );
+            let again = c(dir
+                .join(format!(
+                    "{why}-{}.pbvault",
+                    given.as_object().unwrap().len()
+                ))
+                .to_str()
+                .unwrap());
+            let backed = answer(pb_local_backup(vault.as_ptr(), again.as_ptr(), false));
+            assert_eq!(backed["ok"], true, "{backed}");
+            assert_eq!(answer(pb_local_backup_status(vault.as_ptr()))["ok"], true);
+            assert_eq!(answer(pb_local_backup_not_now(vault.as_ptr()))["ok"], true);
+            assert_eq!(
+                answer(pb_local_confirm_export(vault.as_ptr(), password, len))["ok"],
+                true
+            );
+            let exported = c(dir
+                .join(format!("{why}-{}.json", given.as_object().unwrap().len()))
+                .to_str()
+                .unwrap());
+            assert_eq!(
+                answer(pb_export(
+                    vault.as_ptr(),
+                    json_format.as_ptr(),
+                    exported.as_ptr(),
+                    none.as_ptr()
+                ))["ok"],
+                true
+            );
+            let prefs = c(r#"{"lockAfterMinutes": 5, "lockOnSleep": true}"#);
+            assert_eq!(
+                answer(pb_set_preferences(vault.as_ptr(), prefs.as_ptr()))["ok"],
+                true
+            );
+            let options = c(r#"{"length": 20}"#);
+            assert!(answer(pb_generate(vault.as_ptr(), options.as_ptr()))["password"].is_string());
+            assert_eq!(answer(pb_local_restore_check(backup.as_ptr()))["ok"], true);
+            assert_eq!(
+                std::fs::read(dir.join("local").join(&id).join("vault")).unwrap(),
+                saved,
+                "{given}: and still as it was"
+            );
+        }
+    }
+
+    unsafe {
+        // Allowed again (managed, with "on"): the vault is as it was, and
+        // takes a change.
+        let _on = Managed::give(
+            json!({ "ServerUrl": "https://vault.example.test", "LocalVaults": " ON" }),
+        );
+        assert_eq!(
+            answer(pb_local_allowed()),
+            json!({ "ok": true, "allowed": true, "why": null })
+        );
+        let yes = c("true");
+        assert_eq!(
+            answer(pb_set_favorite(
+                vault.as_ptr(),
+                item_c.as_ptr(),
+                yes.as_ptr()
+            ))["ok"],
+            true
+        );
+        // Deleting it, while off.
+        let _off = Managed::give(json!({ "LocalVaults": "off" }));
+        let (password, len) = bytes(COMPOSED);
+        assert_eq!(
+            answer(pb_local_delete(vault.as_ptr(), password, len))["ok"],
+            true
+        );
+        assert!(!dir.join("local").join(&id).exists());
+    }
+
+    // Nothing was looked up or connected to.
+    assert_eq!(network.contacts(), []);
+    drop(managed);
+    drop(network);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -59,6 +59,7 @@ use super::{
 };
 use crate::autolock::{AutoLock, Preferences};
 use crate::crypto::SymmetricKey;
+use crate::managed::{self, LocalVaults};
 use crate::vault::{now_iso8601, Item, ItemDraft, ItemKind, Vault};
 
 mod backups;
@@ -206,6 +207,26 @@ pub enum LocalError {
     Backup(BackupError),
     /// A backup wasn't restored, and why. Nothing here changed.
     Restore(RestoreError),
+    /// Vaults that are only on this device aren't allowed here now
+    /// (managed.rs), and why: nothing was made, restored, or changed.
+    /// `existing`: it was a vault here, which still opens, backs up,
+    /// exports, and deletes.
+    Off {
+        why: LocalVaults,
+        existing: bool,
+    },
+}
+
+/// Whether this device allows vaults that are only on it to be made,
+/// restored, or changed now (DESIGN.md in the meta repo, "The managed
+/// setting (piece 6)"), read again each time. Each call that does any of
+/// those asks first, before anything else, and `commit` asks again for
+/// every change it saves. `existing`: for a vault that's here.
+pub(crate) fn may_change(existing: bool) -> Result<(), LocalError> {
+    match managed::local_vaults() {
+        LocalVaults::Allowed => Ok(()),
+        why => Err(LocalError::Off { why, existing }),
+    }
 }
 
 impl From<KeepError> for LocalError {
@@ -251,6 +272,7 @@ impl LocalVault {
     /// `NewMasterPassword::for_setting` checks it, in NFC), named `name`,
     /// with nothing in it. It's unlocked.
     pub fn make(local: &Local, password: &[u8], name: &str) -> Result<LocalVault, LocalError> {
+        may_change(false)?;
         let password = NewMasterPassword::for_setting(password).map_err(LocalError::CantSet)?;
         let keys = Unlocked::create(&password)?;
         let name = keys.user_key().encrypt_str(name.trim()).to_string();
@@ -460,6 +482,7 @@ impl LocalVault {
         current: &[u8],
         new: &[u8],
     ) -> Result<Vec<PreviousCopy>, LocalError> {
+        may_change(true)?;
         self.check_master_password(current)?;
         let new = NewMasterPassword::for_setting(new).map_err(LocalError::CantSet)?;
         for _ in 0..TRIES {
@@ -502,6 +525,13 @@ impl LocalVault {
     /// rest are saved. Answers the items left out; with all of them left
     /// out, nothing is saved.
     fn commit_each(&mut self, mut change: Change, each: bool) -> Result<Vec<String>, LocalError> {
+        // Every change asks again here, so one a later piece adds (import, a
+        // copy from an account, attachments, saving through autofill, a
+        // passkey's counter) is refused while local vaults are off unless
+        // it says why not. Moving into an account (piece 13) is allowed
+        // while they're off: its one save marking what moved comes here
+        // too, and piece 13 lets that one through by its own name.
+        may_change(true)?;
         let mut left = Vec::new();
         let mut tries = 0;
         while tries < TRIES {
@@ -595,6 +625,7 @@ impl LocalVault {
     /// items. A new item gets an id and its dates; an edit is put into the
     /// item's stored text, keeping what it doesn't write.
     pub fn save(&mut self, id: Option<&str>, draft: &ItemDraft) -> Result<String, LocalError> {
+        may_change(true)?;
         let open = self.unlocked()?;
         let vault = &open.vault;
         if draft.organization_id.is_some() {
@@ -660,6 +691,7 @@ impl LocalVault {
 
     /// Makes a folder, its name under the user key, and answers its id.
     pub fn create_folder(&mut self, name: &str) -> Result<String, LocalError> {
+        may_change(true)?;
         let name = folder_name(name)?;
         let open = self.unlocked()?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -676,6 +708,7 @@ impl LocalVault {
 
     /// Renames a folder: the rest of its text stays.
     pub fn rename_folder(&mut self, id: &str, name: &str) -> Result<(), LocalError> {
+        may_change(true)?;
         let name = folder_name(name)?;
         let open = self.unlocked()?;
         if !open.vault.folders.contains_key(id) {
@@ -701,6 +734,7 @@ impl LocalVault {
     /// Deletes a folder for good: each item in it goes in no folder, and the
     /// folder's id and date go in `removed`.
     pub fn delete_folder(&mut self, id: &str) -> Result<(), LocalError> {
+        may_change(true)?;
         let open = self.unlocked()?;
         let was = open.text_of(List::Folders, id)?;
         let now = now_iso8601();
@@ -872,6 +906,18 @@ impl fmt::Display for LocalError {
             LocalError::Restore(RestoreError::Here) => write!(f, "This vault is on this device already. Replace the one here with it, or cancel."),
             LocalError::Restore(RestoreError::NotACopy) => write!(f, "That vault on this device isn't a copy of this backup, so it wasn't replaced."),
             LocalError::Restore(RestoreError::OtherPassword) => write!(f, "The vault on this device has another master password than this backup, so PassBundle can't replace it with this backup yet. Nothing changed."),
+            LocalError::Off { why: LocalVaults::NotRead, .. } => write!(f, "PassBundle hasn't read this device's settings yet, so it can't make or change a vault that's only on this device. Close PassBundle and open it again."),
+            LocalError::Off { why, existing } => {
+                match why {
+                    LocalVaults::TurnedOff => write!(f, "Vaults that are only on this device are turned off here by an administrator")?,
+                    _ => write!(f, "Your organization manages PassBundle on this device and doesn't allow vaults that are only on this device")?,
+                }
+                if *existing {
+                    write!(f, ", so this one can't be changed. You can still open it, back it up, export it, or delete it.")
+                } else {
+                    write!(f, ".")
+                }
+            }
         }
     }
 }

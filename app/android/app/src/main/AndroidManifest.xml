@@ -132,7 +132,7 @@
                 <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
             </intent-filter>
         </service>
-        <!-- What an organization's MDM can set: the server (app_restrictions.xml). -->
+        <!-- What an organization's MDM can set: the server, the organization key fingerprint, and whether vaults on this device only are allowed (app_restrictions.xml). -->
         <meta-data
             android:name="android.content.APP_RESTRICTIONS"
             android:resource="@xml/app_restrictions" />

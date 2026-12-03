@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::super::edit::{Change, List, Step};
 use super::super::items;
-use super::{LocalError, LocalVault, Open};
+use super::{may_change, LocalError, LocalVault, Open};
 use crate::app::bulk::{self, Bulk, Outcome, Plan, Skip, Step as Planned};
 use crate::local::FileError;
 use crate::vault::{now_iso8601, ItemKind};
@@ -42,6 +42,7 @@ impl LocalVault {
     /// One item's mark, saved: refused as a bulk action of that one item
     /// would leave it, and nothing saved when it's as asked already.
     fn mark(&mut self, id: &str, action: &Bulk) -> Result<(), LocalError> {
+        may_change(true)?;
         let open = self.unlocked()?;
         let item = open.vault.item(id).ok_or(LocalError::NoSuchItem)?;
         let already = match action {
@@ -64,6 +65,7 @@ impl LocalVault {
     /// last opened or saved it: which it would act on, and which it would
     /// leave, with why. Nothing is saved.
     pub fn bulk_plan(&self, ids: &[String], action: &Bulk) -> Result<Plan, LocalError> {
+        may_change(true)?;
         let (steps, skipped) = self.planned(ids, action, false)?;
         Ok(Plan {
             go: steps.into_iter().map(|(id, _)| id).collect(),
@@ -83,6 +85,7 @@ impl LocalVault {
         action: &Bulk,
         typed: Option<&[u8]>,
     ) -> Result<Outcome, LocalError> {
+        may_change(true)?;
         if let Some(typed) = typed {
             self.check_master_password(typed)?;
         }

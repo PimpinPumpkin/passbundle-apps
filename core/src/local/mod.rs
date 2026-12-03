@@ -28,6 +28,8 @@
 //!   one was (`local.json`), and the reminders' rules (piece 5).
 //!   `restore.rs`: restoring one, as a vault of its own or in place of the
 //!   vault here that's a copy of it.
+//! - Whether this device allows local vaults to be made, restored, and
+//!   changed (piece 6): `vault.rs`, `may_change`, from `crate::managed`.
 
 mod backups;
 mod body;
@@ -61,6 +63,7 @@ pub use password::{CantSet, MasterPassword, NewMasterPassword};
 pub use read::{Attachment, Checked, Opened};
 pub use restore::{Backup, RestoreError, NEVER_SEEN};
 pub use saving::{Kept, Newer};
+pub(crate) use vault::may_change;
 pub use vault::{BackedUp, Here, LocalError, LocalVault};
 pub use write::{write_backup, File, Saved, Unlocked};
 

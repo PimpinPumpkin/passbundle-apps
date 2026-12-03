@@ -433,7 +433,8 @@ impl Accounts {
     }
 
     /// Makes a local vault, under a new master password (as `LocalVault::make`
-    /// checks it), named `name`; it's open. Refused when `MOST` accounts and
+    /// checks it), named `name`; it's open. Refused while this device doesn't
+    /// allow local vaults (managed.rs), and when `MOST` accounts and
     /// local vaults are here already. A vault the disk didn't confirm is
     /// made all the same: it's held, locked, and opens with its password.
     pub fn make_local(
@@ -441,6 +442,8 @@ impl Accounts {
         password: &[u8],
         name: &str,
     ) -> std::result::Result<String, LocalError> {
+        // Whether this device allows it comes first, before how many are here.
+        crate::local::may_change(false)?;
         if self.list.len() + self.locals.len() >= MOST {
             return Err(LocalError::TooMany);
         }
@@ -527,8 +530,11 @@ impl Accounts {
     /// are here; otherwise in place of the vault here with that id, which
     /// must be a copy of it, kept as a previous copy. Gives its id. The
     /// backup is let go once it's restored; a refusal or a failure keeps it,
-    /// to try again.
+    /// to try again. Either is refused first while this device doesn't allow
+    /// local vaults (managed.rs).
     pub fn restore(&mut self, replace: &str) -> std::result::Result<String, LocalError> {
+        // Whether this device allows it comes first, before what's held or here.
+        crate::local::may_change(!replace.is_empty())?;
         let backup = self
             .restoring
             .as_mut()

@@ -179,6 +179,9 @@ class Core {
   );
   late final _state = _lib.lookupFunction<_Str1, _Str1>('pb_state');
   late final _servers = _lib.lookupFunction<_Str0, _Str0>('pb_servers');
+  late final _localAllowed = _lib.lookupFunction<_Str0, _Str0>(
+    'pb_local_allowed',
+  );
   late final _signIn = _lib.lookupFunction<_Str3, _Str3>('pb_sign_in');
   late final _checkServer = _lib.lookupFunction<_Str1, _Str1>(
     'pb_check_server',
@@ -557,6 +560,17 @@ class Core {
   /// On Android, the server an organization's MDM set (its managed
   /// configuration), which only the app's Kotlin can read; read at start.
   static String? _managedOnPhone;
+
+  /// Whether vaults that are only on this device may be made, restored,
+  /// and changed here (DESIGN.md in the meta repo, "The managed setting
+  /// (piece 6)"): `allowed`, and `why` not: "managed" (the organization
+  /// manages the device and doesn't allow them), "off" (an administrator
+  /// turned them off), or "notRead" (a phone's Kotlin or Swift hasn't
+  /// handed the core its managed configuration yet). The core reads it
+  /// again each time; on a phone it has it straight from Kotlin or Swift,
+  /// never from Dart. The screens use it from piece 7.
+  Map<String, dynamic> localVaultsAllowed() =>
+      _answer(_localAllowed()) as Map<String, dynamic>;
 
   /// The account's "signedOut", "locked", or "unlocked", with "server" and
   /// "email"; for none, "signedOut" with the server and email last signed
