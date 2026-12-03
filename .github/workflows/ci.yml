@@ -37,9 +37,12 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
-    # Windows' runs take about 15 minutes with a warm cache and go past 20
-    # without one (lints 3 minutes instead of 34 seconds); twice so far.
-    timeout-minutes: ${{ startsWith(matrix.os, 'windows') && 30 || 20 }}
+    # The limit is for a hung job, not a slow one. As of December 2026 a run
+    # takes 14 to 20 minutes on macOS and Linux and up to 29 on Windows, and
+    # macOS ran out of 20 minutes four times on December 3, each in its last
+    # steps (three in the network recorder, one saving the cache after every
+    # test had passed). About half again over the longest runs.
+    timeout-minutes: ${{ startsWith(matrix.os, 'windows') && 45 || 30 }}
     defaults:
       run:
         shell: bash
