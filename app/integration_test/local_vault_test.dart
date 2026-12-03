@@ -304,6 +304,13 @@ void main() {
       await home();
       await open('Home mail');
       await tapWhenStill(tester, find.byTooltip('Move to trash'));
+      // "Moved Home mail out of Archive." has Undo, so it stays until it's
+      // dismissed, and the next message waits behind it.
+      for (final messenger in tester.stateList<ScaffoldMessengerState>(
+        find.byType(ScaffoldMessenger),
+      )) {
+        messenger.removeCurrentSnackBar();
+      }
       await tapWhenStill(tester, find.widgetWithText(FilledButton, 'Move to trash'));
       await pumpUntil(tester, find.text('Moved Home mail to the trash.'));
       await go('Trash');
