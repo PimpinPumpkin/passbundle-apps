@@ -235,12 +235,11 @@ fn linux_reads_its_policy_file_only_while_only_its_owner_can_change_it() {
     }
     mode(0o644);
     // Owned by someone other than the owner it must have: this test's file
-    // isn't root's, which the app asks for.
-    assert_ne!(
-        me, 0,
-        "run as root, this can't show a file root doesn't own"
-    );
-    assert_eq!(read(&file, 0), None);
+    // isn't root's, which the app asks for (run as root, it is, so only the
+    // other owner shows it).
+    if me != 0 {
+        assert_eq!(read(&file, 0), None);
+    }
     assert_eq!(read(&file, me + 1), None);
     // Writable by its group, or by anyone else.
     for writable in [0o664, 0o646, 0o666, 0o624, 0o642] {
