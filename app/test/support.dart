@@ -281,18 +281,20 @@ Future<void> pumpUntil(
 }
 
 /// Pumps until something is gone (a spinner, say), giving slow core calls
-/// real time.
+/// real time. [step] moves the test's own clock on each time as well, for
+/// what only goes after an animation (a page closing, say).
 Future<void> pumpUntilGone(
   WidgetTester tester,
   Finder finder, {
   Duration timeout = const Duration(seconds: 20),
+  Duration step = Duration.zero,
 }) async {
   final end = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(end)) {
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 50)),
     );
-    await tester.pump();
+    await tester.pump(step);
     if (finder.evaluate().isEmpty) return;
   }
   throw TestFailure('Never went: $finder');
