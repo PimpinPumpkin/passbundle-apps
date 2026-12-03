@@ -5,12 +5,13 @@
 // unlocking with a wrong and a right password, an item made, edited,
 // archived, trashed, and restored), then deleting it both ways.
 //
-// On Android's emulator (tools/android-app-test.sh), the bytes Android says
-// the app has sent (TrafficStats, through MainActivity.kt's `sentBytes`) are
-// the same after as before. On Linux, CI's App job runs it as a Linux app
-// under strace, and tools/check-strace.py fails on anything the app's
-// processes connected to that isn't on its list; there the core has its test
-// hooks, and its network recorder, refusing everything, records nothing.
+// On Android's emulator, tools/android-app-test.sh counts every packet an
+// app sends off the phone while it runs (iptables, as root), loopback aside,
+// where flutter test talks to the app: none may. On Linux, CI's App job runs
+// it as a Linux app under strace, and tools/check-strace.py fails on anything
+// the app's processes connected to that isn't on its list; there the core
+// has its test hooks, and its network recorder, refusing everything, records
+// nothing.
 // A phone's screens and a computer's are both driven: the emulator's is a
 // phone's, and Linux's window is wide.
 import 'dart:io';
@@ -72,10 +73,6 @@ Future<void> tapWhenStill(WidgetTester tester, Finder finder) async {
   await tester.pump(const Duration(milliseconds: 100));
 }
 
-/// What Android says this app has sent, in bytes (null elsewhere).
-Future<int?> sentBytes() async =>
-    Platform.isAndroid ? Core.platform.invokeMethod<int>('sentBytes') : null;
-
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
@@ -90,7 +87,6 @@ void main() {
         tester.testTextInput.register();
         addTearDown(tester.testTextInput.unregister);
       }
-      final before = await sentBytes();
       // The core's network recorder, where it has one (the core's test
       // hooks: Linux's run in CI, not the emulator's release-built core).
       var recording = false;
@@ -371,10 +367,6 @@ void main() {
       // Nothing was sent.
       if (recording) {
         expect(Core().testNetwork(false), isEmpty);
-      }
-      final after = await sentBytes();
-      if (before != null) {
-        expect(after, before, reason: 'bytes Android says PassBundle sent');
       }
       dir.deleteSync(recursive: true);
     },

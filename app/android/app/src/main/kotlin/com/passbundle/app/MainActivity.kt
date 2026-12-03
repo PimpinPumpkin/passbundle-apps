@@ -105,18 +105,6 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     // Where the core keeps the vault: this app's private files.
                     "filesDir" -> result.success(filesDir.absolutePath)
-                    // For the phone tests (debug builds; null in a release): how many
-                    // bytes Android says this app has sent, over every network, since
-                    // the phone started, which making and using a vault that stays on
-                    // the phone mustn't change (integration_test/local_vault_test.dart).
-                    "sentBytes" ->
-                        result.success(
-                            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-                                android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
-                            } else {
-                                null
-                            },
-                        )
                     // A sign-in, a card, or an address to save, once: the editor opens with it (vault.dart).
                     "pendingSave" -> result.success(PassBundleAutofill.takeSave())
                     // The server an organization's MDM set (app_restrictions.xml), if any.
