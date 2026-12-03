@@ -33,6 +33,7 @@ START = [
 ]
 LISTED = [
     '200 connect(5, {sa_family=AF_UNIX, sun_path=@"/tmp/.X11-unix/X95"}, 21) = 0',
+    '200 connect(7, {sa_family=AF_UNIX, sun_path="/run/user/1001/wayland-0"}, 27) = -1 ENOENT (No such file or directory)',
     '201 connect(6, {sa_family=AF_UNIX, sun_path="/tmp/dbus-AbCdEf123"}, 110) = 0',
     '201 connect(7, {sa_family=AF_UNIX, sun_path="/run/dbus/system_bus_socket"}, 110) = 0',
     '200 connect(8, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT (No such file or directory)',
@@ -63,6 +64,7 @@ def main():
     must_pass(START + LISTED, "the listed ones")
     _, said = run(START + LISTED)
     assert any("X server" in s for s in said), said
+    assert any("Wayland" in s for s in said), said
     assert any("Dart VM service" in s for s in said), said
 
     # Each thing it looks for, from the app, its thread, and its child.

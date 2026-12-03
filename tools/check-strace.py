@@ -29,6 +29,10 @@ import sys
 LISTED = [
     (r"^@?/tmp/\.X11-unix/X\d+$", "the X server (Xvfb in CI), which draws the window"),
     (
+        r"^(/run/user/\d+|/tmp)/wayland-\d+$",
+        "a Wayland compositor, which GTK tries before X to draw the window (there's none in CI, so it fails)",
+    ),
+    (
         r"^@?/tmp/dbus-[A-Za-z0-9]+$",
         "the D-Bus session bus dbus-run-session started: GTK's settings, the accessibility bus's address, and GNOME's idle time for locking",
     ),
