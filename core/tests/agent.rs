@@ -487,3 +487,124 @@ fn each_account_has_its_own_and_signing_out_of_one_leaves_the_other() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A local vault's key (DESIGN.md in the meta repo, "PIN and biometrics
+/// (piece 8)"): kept under this device's id for the vault, never the vault
+/// id in its file, beside an account whose id on its server is that file's.
+/// Turned on, used, and removed by a new master password and by deleting the
+/// vault, each leaving the account's; and a key the vault's header doesn't
+/// take kept until the master password shows it's another one.
+#[test]
+fn a_local_vault_keeps_its_own_key_under_its_id_here_beside_an_account_with_its_file_id() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use passbundle_core::accounts::Accounts;
+    use passbundle_core::local::LocalError;
+    use passbundle_core::secrets::MemorySecretStore;
+    use std::sync::Arc;
+    let Some(agent) = TestAgent::start() else {
+        return;
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/local-vault-v1.json")).unwrap();
+    let saves = &v["saves"];
+    let vault_id = saves["vaultId"].as_str().unwrap();
+    let b64 = |v: &serde_json::Value| STANDARD.decode(v.as_str().unwrap()).unwrap();
+    let password = b64(&saves["passwordBytes"]);
+    let user_key = SymmetricKey::from_bytes(&b64(&saves["userKey"])).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "pb-core-agent-local-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let id = "00112233445566778899aabbccddeeff";
+    std::fs::create_dir_all(dir.join("local").join(id)).unwrap();
+    let file = b64(&saves["save4"]["file"]);
+    std::fs::write(dir.join("local").join(id).join("vault"), &file).unwrap();
+    let mut accounts = Accounts::open(&dir, Arc::new(MemorySecretStore::default()));
+    accounts.use_agent_at(agent.address.clone(), agent.program.clone());
+
+    // An account whose id on its server is the vault file's, with its own key.
+    let theirs = SymmetricKey::generate();
+    agent.answers(&[true]);
+    assert!(agent
+        .connect(vault_id)
+        .enroll(&theirs, "ana@example.test")
+        .unwrap());
+
+    // The vault turns it on, named in the prompt, under its id here.
+    assert_eq!(
+        accounts.local_biometric_status(id).unwrap(),
+        Status::NotSetUp
+    );
+    accounts.local(id).unwrap().unlock(&password).unwrap();
+    agent.answers(&[true]);
+    assert!(accounts.local_biometric_enroll(id).unwrap());
+    assert!(
+        agent
+            .prompts()
+            .contains("On this device in the PassBundle app"),
+        "{}",
+        agent.prompts()
+    );
+    assert_eq!(accounts.local_biometric_status(id).unwrap(), Status::SetUp);
+    agent.answers(&[true]);
+    assert_eq!(agent.connect(id).unlock().unwrap(), Some(user_key.clone()));
+    agent.answers(&[true]);
+    assert_eq!(
+        agent.connect(vault_id).unlock().unwrap(),
+        Some(theirs.clone())
+    );
+
+    // Locked, it unlocks with it.
+    accounts.lock(id);
+    agent.answers(&[true]);
+    assert_eq!(
+        accounts.local_biometric_unlock(id, "Windows Hello"),
+        Ok(true)
+    );
+    assert!(accounts.local(id).unwrap().is_unlocked());
+
+    // A changed file: its key isn't taken, and stays, as does the account's.
+    accounts.lock(id);
+    let length = u32::from_be_bytes(file[12..16].try_into().unwrap()) as usize;
+    let mut changed = file.clone();
+    let at = 16
+        + std::str::from_utf8(&file[16..16 + length])
+            .unwrap()
+            .find("\"saved\":4")
+            .unwrap()
+        + 8;
+    changed[at] = b'7';
+    use sha2::{Digest, Sha256};
+    let checksum = Sha256::digest(&changed[..16 + length]);
+    changed[16 + length..16 + length + 32].copy_from_slice(&checksum);
+    std::fs::write(dir.join("local").join(id).join("vault"), &changed).unwrap();
+    agent.answers(&[true]);
+    assert_eq!(
+        accounts.local_biometric_unlock(id, "Windows Hello"),
+        Err(LocalError::UseMasterPassword {
+            with: "Windows Hello"
+        })
+    );
+    std::fs::write(dir.join("local").join(id).join("vault"), &file).unwrap();
+    accounts.local_open(id, &password).unwrap();
+    assert_eq!(accounts.local_biometric_status(id).unwrap(), Status::SetUp);
+
+    // A new master password removes the vault's own, and only its own.
+    let new = "Hx7$kTq2-Rn5!wBz8mc pacific";
+    accounts
+        .local_new_password(id, &password, new.as_bytes())
+        .unwrap();
+    assert_eq!(
+        accounts.local_biometric_status(id).unwrap(),
+        Status::NotSetUp
+    );
+    assert_eq!(agent.connect(vault_id).status().unwrap(), Status::SetUp);
+
+    // On again, then deleting the vault removes it, and only it.
+    agent.answers(&[true]);
+    assert!(accounts.local_biometric_enroll(id).unwrap());
+    accounts.delete_local(id, new.as_bytes()).unwrap();
+    assert_eq!(agent.connect(id).status().unwrap(), Status::NotSetUp);
+    assert_eq!(agent.connect(vault_id).status().unwrap(), Status::SetUp);
+    let _ = std::fs::remove_dir_all(&dir);
+}

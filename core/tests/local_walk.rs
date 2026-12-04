@@ -349,8 +349,8 @@ fn every_call_on(on: &On, walked: &mut Walked) {
         // The master password as text.
         put("pb_unlock", pb_unlock(id, typed.as_ptr()));
 
-        // The account menu (piece 7), then later pieces': the PIN and
-        // biometrics, import, and attachments.
+        // The account menu (piece 7), the PIN and biometrics (piece 8),
+        // then later pieces': import, and attachments.
         put("pb_switch", pb_switch(id));
         let label = c(r#"{"name": "Walk"}"#);
         put(
@@ -536,7 +536,7 @@ const NOT_ABOUT_A_VAULT: [(&str, &str); 59] = [
 /// with pieces 9 and 11.
 fn built_elsewhere() -> Vec<(String, &'static str)> {
     const IPHONE: &str = "the iPhone's only, and nothing on the iPhone opens a local vault until piece 11: on a local vault's id it finds no account (`on_phone`), and across accounts leaves local vaults out";
-    const ANDROID: &str = "Android's only (android.rs): on a local vault's id it finds no account (`on_phone`) or refuses (`on_account`), and across accounts leaves local vaults out until piece 9";
+    const ANDROID: &str = "Android's only (android.rs): on a local vault's id it finds no account (`on_phone`) or refuses (`on_account`), and across accounts leaves local vaults out until piece 9; but `user_key` and `unlock_with_key`, biometric unlock, take a local vault's id from piece 8, as the Mac's `pb_user_key` and `pb_unlock_with_key` do (Android's emulator test makes them)";
     let mut elsewhere: Vec<(String, &str)> = [
         "pb_secret",
         "pb_autofill_open",
@@ -550,15 +550,21 @@ fn built_elsewhere() -> Vec<(String, &'static str)> {
     .map(|name| ((*name).to_owned(), IPHONE))
     .collect();
     if !cfg!(target_os = "macos") {
-        for name in [
-            "pb_user_key",
-            "pb_unlock_with_key",
-            "pb_confirm_approval_with_key",
+        for (name, why) in [
+            (
+                "pb_user_key",
+                "the Mac's and the iPhone's only: on the Mac, a local vault's user key for its own Touch ID (piece 8), and the walk makes it there",
+            ),
+            (
+                "pb_unlock_with_key",
+                "the Mac's and the iPhone's only: on the Mac, a local vault opened with its own Touch ID's key (piece 8), and the walk makes it there",
+            ),
+            (
+                "pb_confirm_approval_with_key",
+                "the Mac's and the iPhone's only: approving a sign-in, an account's, so it refuses a local vault's id",
+            ),
         ] {
-            elsewhere.push((
-                name.to_owned(),
-                "the Mac's and the iPhone's only: refuses a local vault's id (piece 8)",
-            ));
+            elsewhere.push((name.to_owned(), why));
         }
     }
     // A phone's own code hands the core the MDM's managed configuration;
@@ -663,11 +669,30 @@ impl Drop for Managed {
     }
 }
 
+/// The memory store the next `pb_open` makes stands in for a device that
+/// can seal (piece 8), until this is dropped.
+struct DeviceSeal;
+
+impl DeviceSeal {
+    fn on() -> DeviceSeal {
+        answer(pb_test_device_seal(true));
+        DeviceSeal
+    }
+}
+
+impl Drop for DeviceSeal {
+    fn drop(&mut self) {
+        answer(pb_test_device_seal(false));
+    }
+}
+
 #[test]
 fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     let network = Recorder::start(Mode::Refuse);
     // Nothing manages this computer, whatever the one it runs on has.
     let _managed = Managed::give(json!({}));
+    // A device that can keep a PIN, so one is set and used (piece 8).
+    let _seal = DeviceSeal::on();
     let dir = folder("local");
     let app = c(dir.to_str().unwrap());
     let mut walked = Walked::default();
@@ -803,6 +828,55 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     unsafe {
         let icons = c("{}");
         answer(pb_test_icons(icons.as_ptr()));
+    }
+    // A PIN (piece 8): set with the master password as bytes, a wrong one,
+    // the right one, and "Checking it's remembered".
+    unsafe {
+        let vault = c(&id);
+        let (password, len) = bytes(DECOMPOSED);
+        let pin = c("4826");
+        walked.put(
+            "pb_local_pin_set",
+            answer(pb_local_pin_set(
+                vault.as_ptr(),
+                password,
+                len,
+                pin.as_ptr(),
+            )),
+        );
+        walked.put(
+            "pb_pin_status after pb_local_pin_set",
+            answer(pb_pin_status(vault.as_ptr())),
+        );
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        let wrong = c("1111");
+        walked.put(
+            "pb_pin_unlock wrong",
+            answer(pb_pin_unlock(vault.as_ptr(), wrong.as_ptr())),
+        );
+        walked.put(
+            "pb_pin_unlock right",
+            answer(pb_pin_unlock(vault.as_ptr(), pin.as_ptr())),
+        );
+        walked.put(
+            "pb_pin_status opened with it",
+            answer(pb_pin_status(vault.as_ptr())),
+        );
+        walked.put(
+            "pb_local_remembered",
+            answer(pb_local_remembered(vault.as_ptr())),
+        );
+        walked.put(
+            "pb_local_remembered_not_now",
+            answer(pb_local_remembered_not_now(vault.as_ptr())),
+        );
+        walked.put("pb_pin_remove after", answer(pb_pin_remove(vault.as_ptr())));
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        let (password, len) = bytes(COMPOSED);
+        assert_eq!(
+            answer(pb_local_open(vault.as_ptr(), password, len))["ok"],
+            true
+        );
     }
     unsafe {
         let vault = c(&id);
@@ -1053,9 +1127,51 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         "pb_local_delete_forgotten",
         "pb_switch",
         "pb_set_account_label",
+        "pb_pin_status",
+        "pb_pin_unlock",
+        "pb_pin_remove",
+        "pb_local_pin_set",
+        "pb_pin_status after pb_local_pin_set",
+        "pb_pin_unlock right",
+        "pb_pin_status opened with it",
+        "pb_local_remembered",
+        "pb_local_remembered_not_now",
+        "pb_pin_remove after",
     ] {
         assert_eq!(get(name)["ok"], true, "{name}: {}", get(name));
     }
+    // The PIN (piece 8): none while the vault's open, then one set, a
+    // wrong one counted, the right one opening it, and none after.
+    assert_eq!(get("pb_pin_status")["status"], "off");
+    assert_eq!(get("pb_pin_status after pb_local_pin_set")["status"], "on");
+    let wrong = get("pb_pin_unlock wrong");
+    assert_eq!(
+        (
+            wrong["ok"].clone(),
+            wrong["error"].clone(),
+            wrong["pinOn"].clone()
+        ),
+        (
+            json!(false),
+            json!("That PIN isn't right. 4 tries left."),
+            json!(true)
+        )
+    );
+    assert_eq!(get("pb_pin_status opened with it")["openedWithPin"], true);
+    assert_eq!(get("pb_pin_remove after")["status"], "off");
+    assert_eq!(get("pb_local_remembered")["due"], false);
+    // Biometrics: no agent here, as on Linux and a Mac without one; never
+    // a refusal as a local vault's.
+    for name in [
+        "pb_biometric_status",
+        "pb_biometric_enroll",
+        "pb_biometric_unlock",
+        "pb_biometric_remove",
+    ] {
+        assert!(!refused(get(name), NOT_YET), "{name}: {}", get(name));
+        assert_ne!(get(name)["error"], ACCOUNT, "{name}");
+    }
+    assert!(get("pb_biometric_status")["status"].is_string());
     // The checks without making a vault: each problem with its field.
     let short = get("pb_local_check_password short");
     assert_eq!(
@@ -1306,14 +1422,7 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         ("pb_confirm_master_password", AS_TEXT),
         ("pb_confirm_export", AS_TEXT),
         ("pb_bulk with a password", AS_TEXT),
-        ("pb_pin_status", NOT_YET),
-        ("pb_pin_set", NOT_YET),
-        ("pb_pin_unlock", NOT_YET),
-        ("pb_pin_remove", NOT_YET),
-        ("pb_biometric_status", NOT_YET),
-        ("pb_biometric_enroll", NOT_YET),
-        ("pb_biometric_unlock", NOT_YET),
-        ("pb_biometric_remove", NOT_YET),
+        ("pb_pin_set", AS_TEXT),
         ("pb_import_read", NOT_YET),
         ("pb_import_save", NOT_YET),
         ("pb_import_cancel", NOT_YET),
@@ -1330,11 +1439,14 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     ] {
         assert!(refused(get(name), words), "{name}: {}", get(name));
     }
+    // The Mac's own Touch ID (piece 8): the open vault's key is given, a
+    // key given back to a vault that's open changes nothing, and approving
+    // is an account's.
     #[cfg(target_os = "macos")]
     {
-        assert_eq!(get("pb_user_key")["given"], false);
-        assert_eq!(get("pb_unlock_with_key"), NOT_YET);
-        assert_eq!(get("pb_confirm_approval_with_key"), NOT_YET);
+        assert_eq!(get("pb_user_key")["given"], true);
+        assert_eq!(get("pb_unlock_with_key"), "");
+        assert_eq!(get("pb_confirm_approval_with_key"), ACCOUNT);
     }
 
     // Every function is made here, or listed with why.

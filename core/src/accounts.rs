@@ -515,6 +515,8 @@ impl Accounts {
             .ok_or(LocalError::Missing)?;
         self.locals[at].delete(password)?;
         self.let_go_of(at);
+        // Its PIN went with its folder; its biometric key is kept elsewhere.
+        let _ = self.remove_local_biometric(id);
         Ok(())
     }
 
@@ -542,7 +544,127 @@ impl Accounts {
         }
         self.locals[at].delete_forgotten()?;
         self.let_go_of(at);
+        let _ = self.remove_local_biometric(id);
         Ok(())
+    }
+
+    /// The store that seals to the device, shared by every account and local
+    /// vault here: a local vault's PIN is sealed with it (piece 8).
+    pub fn secrets(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
+    /// Opens a local vault with its master password (`LocalVault::unlock`),
+    /// then removes its biometric key where it's kept if the master password
+    /// showed it to be out of date (piece 8).
+    pub fn local_open(&mut self, id: &str, typed: &[u8]) -> std::result::Result<(), LocalError> {
+        let vault = self.local(id).ok_or(LocalError::Missing)?;
+        let opened = vault.unlock(typed);
+        let stale = vault.take_stale_biometric();
+        if stale {
+            let _ = self.remove_local_biometric(id);
+        }
+        opened
+    }
+
+    /// A new master password for a local vault (`LocalVault::change_password`):
+    /// its PIN goes there, and its biometric key here, since both opened the
+    /// old one. Gives the previous copies that still open with the old one.
+    pub fn local_new_password(
+        &mut self,
+        id: &str,
+        current: &[u8],
+        new: &[u8],
+    ) -> std::result::Result<Vec<crate::local::PreviousCopy>, LocalError> {
+        let vault = self.local(id).ok_or(LocalError::Missing)?;
+        let changed = vault.change_password(current, new);
+        if vault.take_stale_biometric() {
+            let _ = self.remove_local_biometric(id);
+        }
+        changed
+    }
+
+    /// The desktop agent, for a local vault: under its id here, never the
+    /// vault id in its file (DESIGN.md in the meta repo, "PIN and biometrics
+    /// (piece 8)").
+    fn local_agent(&self, id: &str) -> Result<crate::agent::Agent> {
+        let (address, program) = match &self.agent {
+            Some(found) => found.clone(),
+            None => crate::agent::Agent::installed()?,
+        };
+        crate::agent::Agent::connect(&address, &program, id)
+    }
+
+    /// Whether a local vault can unlock with Windows Hello (or the agent's
+    /// stand-in) here.
+    pub fn local_biometric_status(&self, id: &str) -> Result<crate::agent::Status> {
+        if !self.is_local(id) {
+            return Err(Error::SignedOut);
+        }
+        self.local_agent(id)?.status()
+    }
+
+    /// Turns it on for an open local vault, not one a PIN opened: the agent
+    /// asks, naming the vault, then keeps the user key under its id here.
+    /// Whether the person agreed.
+    pub fn local_biometric_enroll(&self, id: &str) -> std::result::Result<bool, LocalError> {
+        let vault = self.local_ref(id).ok_or(LocalError::Missing)?;
+        if !vault.is_unlocked() {
+            return Err(LocalError::Locked);
+        }
+        let key = vault
+            .user_key_for_biometric()
+            .ok_or(LocalError::Core(crate::app::BIOMETRICS_AFTER_PIN))?;
+        let name = self
+            .local_name(id)
+            .unwrap_or_else(|| ON_THIS_DEVICE.to_owned());
+        self.local_agent(id)
+            .and_then(|mut agent| agent.enroll(key, &name))
+            .map_err(LocalError::Core)
+    }
+
+    /// Unlocks a local vault with the key the agent keeps under its id here
+    /// (`LocalVault::unlock_with_biometric_key`). False if the person
+    /// cancelled. A key the vault's header doesn't take asks for the master
+    /// password, and the agent keeps it.
+    pub fn local_biometric_unlock(
+        &mut self,
+        id: &str,
+        method: &'static str,
+    ) -> std::result::Result<bool, LocalError> {
+        if !self.is_local(id) {
+            return Err(LocalError::Missing);
+        }
+        let key = self
+            .local_agent(id)
+            .and_then(|mut agent| agent.unlock())
+            .map_err(LocalError::Core)?;
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        let vault = self.local(id).ok_or(LocalError::Missing)?;
+        vault.unlock_with_biometric_key(&key, method).map(|()| true)
+    }
+
+    /// Turns a local vault's biometric unlock off where it's kept, by its
+    /// id here: Android's own Keystore key and sealed key, the Mac app's
+    /// file (its Swift), or the desktop agent's. Another's is never touched.
+    pub fn remove_local_biometric(&self, id: &str) -> Result<()> {
+        #[cfg(target_os = "android")]
+        {
+            crate::android::remove_biometric(id);
+            Ok(())
+        }
+        #[cfg(all(any(target_os = "ios", target_os = "macos"), feature = "ffi"))]
+        {
+            crate::ffi::remove_biometric(id);
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "android",
+            all(any(target_os = "ios", target_os = "macos"), feature = "ffi")
+        )))]
+        self.local_agent(id)?.remove()
     }
 
     /// A local vault that was deleted: let go of, and not shown.
@@ -2083,6 +2205,111 @@ mod tests {
     /// local vault in the core (piece 4)", "The bridge"): found in `local/`
     /// as the app opens, each locked; made up to five accounts and vaults in
     /// all; locked, used, and locked by itself as accounts are; deleted with
+    /// A local vault whose file says an account's id on its server, beside
+    /// that account (piece 8): each one's PIN is its own, in its own folder,
+    /// sealed for its own id here, and wrapped for its own server ("local"
+    /// for the vault): setting, using, and removing either leaves the
+    /// other's, and neither's record opens as the other's.
+    #[test]
+    fn a_local_vaults_pin_and_an_accounts_with_its_file_id_never_touch_each_other() {
+        use crate::app::PinStatus;
+        use crate::pin::{For, Kept as KeptPin, Opened, Record};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/vectors/local-vault-v1.json")).unwrap();
+        let saves = &v["saves"];
+        let vault_id = saves["vaultId"].as_str().unwrap();
+        let dir = new_dir();
+        // The account's id on its server is the vault file's id.
+        let made = work();
+        let mut sync: serde_json::Value = serde_json::from_str(&made.sync).unwrap();
+        sync["profile"]["id"] = vault_id.into();
+        let account = new_id();
+        let store = Store::new(dir.join("accounts").join(&account));
+        store.save_settings(&settings(made, "the-install")).unwrap();
+        store.save_sync(&sync.to_string()).unwrap();
+        let local = "00112233445566778899aabbccddeeff";
+        let folder = dir.join("local").join(local);
+        fs::create_dir_all(&folder).unwrap();
+        let file = STANDARD
+            .decode(saves["save4"]["file"].as_str().unwrap())
+            .unwrap();
+        fs::write(folder.join("vault"), file).unwrap();
+        let password = STANDARD
+            .decode(saves["passwordBytes"].as_str().unwrap())
+            .unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let mut accounts = Accounts::open(&dir, secrets.clone());
+
+        let app = accounts.app(&account).unwrap();
+        app.unlock(made.password).unwrap();
+        app.set_pin(made.password, "2580").unwrap();
+        app.lock();
+        let vault = accounts.local(local).unwrap();
+        vault.unlock(&password).unwrap();
+        vault.set_pin(&*secrets, &password, "2580").unwrap();
+        vault.lock();
+        let account_file = dir.join("accounts").join(&account).join("pin.json");
+        let local_file = folder.join("pin.json");
+        let kept = |path: &Path| KeptPin::parse(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(kept(&local_file).vault_id(), Some(vault_id));
+        assert_eq!(kept(&account_file).vault_id(), None);
+
+        // Neither's seal opens as the other's id here, and neither's record
+        // opens for the other's server, though the ids on it are the same.
+        let record = |path: &Path, id: &str| {
+            secrets
+                .open_from_device(id, &kept(path).sealed().unwrap())
+                .map(|r| Record::from_json(&r).unwrap())
+        };
+        assert!(record(&local_file, &account).is_none());
+        assert!(record(&account_file, local).is_none());
+        let theirs = record(&account_file, &account).unwrap();
+        let as_local = For {
+            server: "local",
+            user_id: vault_id,
+            account: &account,
+        };
+        assert!(matches!(
+            theirs.open("2580", &as_local),
+            Ok(Opened::WrongPin)
+        ));
+        let ours = record(&local_file, local).unwrap();
+        let as_account = For {
+            server: made.server,
+            user_id: vault_id,
+            account: local,
+        };
+        assert!(matches!(
+            ours.open("2580", &as_account),
+            Ok(Opened::WrongPin)
+        ));
+
+        // Each opens its own; removing one leaves the other.
+        accounts
+            .local(local)
+            .unwrap()
+            .unlock_with_pin(&*secrets, "2580")
+            .unwrap();
+        accounts
+            .app(&account)
+            .unwrap()
+            .unlock_with_pin("2580")
+            .unwrap();
+        accounts.local(local).unwrap().remove_pin().unwrap();
+        assert!(!local_file.exists() && account_file.exists());
+        assert_eq!(accounts.app(&account).unwrap().pin_status(), PinStatus::On);
+        let vault = accounts.local(local).unwrap();
+        vault.set_pin(&*secrets, &password, "2580").unwrap();
+        accounts.app(&account).unwrap().remove_pin();
+        assert!(local_file.exists() && !account_file.exists());
+        assert_eq!(
+            accounts.local(local).unwrap().pin_status(&*secrets),
+            PinStatus::On
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// their master password and let go; never an account's app; and none
     /// beside the app (the iPhone's AutoFill extension, piece 11).
     #[test]
