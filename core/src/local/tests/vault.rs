@@ -15,7 +15,7 @@ use super::super::disk::layer::{self, Fault, Op, Plan, Run, When};
 use super::super::edit::{Change, List, Step};
 use super::super::read::read_header;
 use super::super::*;
-use super::saving::{copy_tree, every_stop, Ready, Sandbox};
+use super::saving::{copy_tree, every_stop, snapshot, Ready, Sandbox};
 use super::{b64, vectors};
 use crate::crypto::{EncString, SymmetricKey};
 use crate::vault::{Card, Field, Identity, ItemDraft, ItemKind};
@@ -1086,4 +1086,211 @@ fn a_copy_whose_header_cant_be_read_is_left_and_copies_a_failed_flush_may_not_ha
         || unlock(&case),
     );
     assert_eq!(answer.unwrap(), PreviousCopy::ALL.to_vec());
+}
+
+/// A vault with three saves after it was made (Mail, Bank, then Card),
+/// locked, its `vault` with a byte changed: the newest previous copy is
+/// `previous-1`, with Mail and Bank. Its folder, and the damaged file.
+fn damaged_with_copies() -> (Sandbox, Local, LocalVault, std::path::PathBuf, Vec<u8>) {
+    let (sandbox, local, mut vault) = made();
+    for name in ["Mail", "Bank", "Card"] {
+        vault.save(None, &login(name, "pw")).unwrap();
+    }
+    vault.lock();
+    let dir = sandbox.vault_dir(vault.id());
+    let mut damaged = fs::read(dir.join("vault")).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    fs::write(dir.join("vault"), &damaged).unwrap();
+    (sandbox, local, vault, dir, damaged)
+}
+
+/// The names of an open vault's items, in order.
+fn item_names(vault: &LocalVault) -> Vec<String> {
+    let mut names: Vec<String> = vault
+        .vault()
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// "Choosing a previous copy" (DESIGN.md in the meta repo, "Saving without
+/// losing it"), from the bridge's call: a vault that doesn't open says so
+/// with its newest whole copy and that copy's date, and once that's chosen
+/// the copy is `vault`, the damaged file is `damaged-1`, and the vault opens
+/// with the copy's master password and saves again. Asked again while
+/// `vault` is whole, nothing changes.
+#[test]
+fn a_vault_that_doesnt_open_puts_back_its_newest_whole_copy_once_chosen_and_keeps_the_damaged_file()
+{
+    let (_sandbox, _local, mut vault, dir, damaged) = damaged_with_copies();
+    let one = fs::read(dir.join("previous-1")).unwrap();
+    let date = fs::metadata(dir.join("previous-1"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let refused = vault.unlock(&typed("composed")).unwrap_err();
+    let LocalError::NotWhole {
+        why: Some(FileError::Damaged),
+        previous: Some(offered),
+    } = &refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(
+        (offered.copy, offered.saved, offered.date),
+        (PreviousCopy::One, 3, date)
+    );
+    assert_eq!(
+        refused.to_string(),
+        "This vault's file is damaged or missing. PassBundle can open its newest earlier copy instead."
+    );
+    let (chosen, kept_as) = vault.use_previous().unwrap();
+    assert_eq!(chosen, *offered);
+    assert_eq!(kept_as.as_deref(), Some("damaged-1"));
+    assert_eq!(fs::read(dir.join("damaged-1")).unwrap(), damaged);
+    assert_eq!(fs::read(dir.join("vault")).unwrap(), one);
+    assert!(!vault.is_unlocked(), "it opens with its master password");
+    vault.unlock(&typed("decomposed")).unwrap();
+    assert_eq!(item_names(&vault), ["Bank", "Mail"]);
+    vault.save(None, &login("After", "pw")).unwrap();
+    // Whole now: asked again, nothing changes, and it says why.
+    let before = snapshot(&dir);
+    assert_eq!(vault.use_previous(), Err(LocalError::NotDamaged));
+    vault.lock();
+    assert_eq!(vault.use_previous(), Err(LocalError::NotDamaged));
+    assert_eq!(snapshot(&dir), before);
+    // Damaged again: the next damaged file is kept as damaged-2, and the
+    // first stays as it was.
+    let mut again = fs::read(dir.join("vault")).unwrap();
+    let last = again.len() - 1;
+    again[last] ^= 1;
+    fs::write(dir.join("vault"), &again).unwrap();
+    assert_eq!(
+        vault.use_previous().unwrap().1.as_deref(),
+        Some("damaged-2")
+    );
+    assert_eq!(fs::read(dir.join("damaged-1")).unwrap(), damaged);
+    assert_eq!(fs::read(dir.join("damaged-2")).unwrap(), again);
+    vault.unlock(&typed("composed")).unwrap();
+    assert_eq!(item_names(&vault), ["Bank", "Mail"]);
+}
+
+/// Only the newest copy that's whole is ever put back, never an older one
+/// in its place: with `previous-1` cut short, `previous-2` (Mail) is the one
+/// offered and the one put back, and `previous-3` (the empty vault) never
+/// is. With no `vault` at all, the same, and nothing is kept as damaged.
+#[test]
+fn only_the_newest_whole_copy_is_put_back() {
+    let (_sandbox, _local, mut vault, dir, _) = damaged_with_copies();
+    let one = fs::read(dir.join("previous-1")).unwrap();
+    fs::write(dir.join("previous-1"), &one[..one.len() - 1]).unwrap();
+    let two = fs::read(dir.join("previous-2")).unwrap();
+    let Err(LocalError::NotWhole {
+        previous: Some(offered),
+        ..
+    }) = vault.unlock(&typed("composed"))
+    else {
+        panic!()
+    };
+    assert_eq!(offered.copy, PreviousCopy::Two);
+    let (chosen, _) = vault.use_previous().unwrap();
+    assert_eq!(chosen.copy, PreviousCopy::Two);
+    assert_eq!(fs::read(dir.join("vault")).unwrap(), two);
+    vault.unlock(&typed("composed")).unwrap();
+    assert_eq!(item_names(&vault), ["Mail"]);
+
+    let (_sandbox, _local, mut vault, dir, _) = damaged_with_copies();
+    fs::remove_file(dir.join("vault")).unwrap();
+    let one = fs::read(dir.join("previous-1")).unwrap();
+    assert!(matches!(
+        vault.unlock(&typed("composed")),
+        Err(LocalError::NotWhole {
+            why: None,
+            previous: Some(_)
+        })
+    ));
+    assert_eq!(vault.use_previous().unwrap().1, None, "nothing to keep");
+    assert_eq!(fs::read(dir.join("vault")).unwrap(), one);
+    assert!(!dir.join("damaged-1").exists());
+}
+
+/// With no previous copy that's whole, nothing is offered, and asking puts
+/// nothing back: the words say to restore a backup, and the folder stays as
+/// it was.
+#[test]
+fn with_no_whole_copy_nothing_is_offered_or_put_back() {
+    // Made and never saved again: no previous copy at all.
+    let (sandbox, _local, mut vault) = made();
+    vault.lock();
+    let dir = sandbox.vault_dir(vault.id());
+    let mut file = fs::read(dir.join("vault")).unwrap();
+    file.truncate(file.len() - 1);
+    fs::write(dir.join("vault"), &file).unwrap();
+    // And one whose copies are all cut short.
+    let (_other, _local, mut cut, cut_dir, _) = damaged_with_copies();
+    for name in ["previous-1", "previous-2", "previous-3"] {
+        let file = fs::read(cut_dir.join(name)).unwrap();
+        fs::write(cut_dir.join(name), &file[..file.len() / 2]).unwrap();
+    }
+    for (vault, dir) in [(&mut vault, &dir), (&mut cut, &cut_dir)] {
+        let refused = vault.unlock(&typed("composed")).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                LocalError::NotWhole {
+                    why: Some(_),
+                    previous: None
+                }
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "This vault's file is damaged or missing, and there's no earlier copy of it here. Restore a backup of it."
+        );
+        let before = snapshot(dir);
+        let asked = vault.use_previous().unwrap_err();
+        assert!(
+            matches!(
+                asked,
+                LocalError::NotWhole {
+                    why: Some(_),
+                    previous: None
+                }
+            ),
+            "{asked:?}"
+        );
+        assert_eq!(snapshot(dir), before);
+    }
+}
+
+/// A `vault` a newer PassBundle saved (its version isn't 1) isn't damage:
+/// it says to update PassBundle, offers no earlier copy, and never has one
+/// put back in its place, which would hide what the newer one saved.
+#[test]
+fn a_vault_a_newer_passbundle_saved_offers_no_earlier_copy_and_none_is_put_back() {
+    let (_sandbox, _local, mut vault, dir, _) = damaged_with_copies();
+    let mut newer = fs::read(dir.join("previous-1")).unwrap();
+    newer[8..12].copy_from_slice(&2u32.to_be_bytes());
+    fs::write(dir.join("vault"), &newer).unwrap();
+    let refused = vault.unlock(&typed("composed")).unwrap_err();
+    assert_eq!(
+        refused,
+        LocalError::NotWhole {
+            why: Some(FileError::NewerApp),
+            previous: None
+        }
+    );
+    assert_eq!(
+        refused.to_string(),
+        "A newer version of PassBundle saved this vault. Update PassBundle, then open it."
+    );
+    let before = snapshot(&dir);
+    assert_eq!(vault.use_previous(), Err(refused));
+    assert_eq!(snapshot(&dir), before);
 }

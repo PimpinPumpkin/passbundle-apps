@@ -353,6 +353,45 @@ fn every_change_to_a_vault_here_is_refused_and_its_file_stays_as_it_was() {
     }
 }
 
+/// Choosing the earlier copy of a vault that doesn't open puts back an
+/// older save, which changes the vault, so it's refused too, with its
+/// folder as it was, though opening still says what's wrong and which copy
+/// there is; allowed again, it's put back.
+#[test]
+fn choosing_an_earlier_copy_is_refused_with_its_folder_as_it_was() {
+    let mut here = here();
+    let dir = here.dir();
+    here.vault().lock();
+    let mut damaged = fs::read(dir.join("vault")).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    fs::write(dir.join("vault"), &damaged).unwrap();
+    let before = snapshot(&dir);
+    for (policy, why) in not_allowed() {
+        set(policy.clone());
+        assert!(
+            matches!(
+                here.vault().unlock(&typed("composed")),
+                Err(LocalError::NotWhole {
+                    previous: Some(_),
+                    ..
+                })
+            ),
+            "{policy:?}"
+        );
+        assert_eq!(
+            here.vault().use_previous(),
+            Err(off(why, true)),
+            "{policy:?}"
+        );
+        assert_eq!(snapshot(&dir), before, "{policy:?}");
+    }
+    set(Policy::default());
+    let (_, kept_as) = here.vault().use_previous().unwrap();
+    assert_eq!(kept_as.as_deref(), Some("damaged-1"));
+    here.vault().unlock(&typed("composed")).unwrap();
+}
+
 #[test]
 fn each_says_so_before_anything_else_it_would_say() {
     let mut here = here();

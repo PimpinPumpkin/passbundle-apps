@@ -132,13 +132,15 @@ bool FlagAt(const EncodableMap* arguments, const char* key) {
 }
 
 // Asks the person for a file to attach to an item, to send in a file Send
-// (`sending`), or to import (`importing`; app/lib/transfer.dart), with
+// (`sending`), to import (`importing`; app/lib/transfer.dart), or a local
+// vault's backup to restore (`restoring`; app/lib/local_vault.dart), with
 // Windows' own picker (app/lib/attaching.dart): its path and name, or null
 // when they chose none. The core reads the file where it is, so nothing is
 // copied.
 void PickFile(HWND owner,
               bool sending,
               bool importing,
+              bool restoring,
               flutter::MethodResult<EncodableValue>& result) {
   IFileOpenDialog* dialog = nullptr;
   if (FAILED(::CoCreateInstance(CLSID_FileOpenDialog, nullptr,
@@ -151,10 +153,12 @@ void PickFile(HWND owner,
   dialog->GetOptions(&options);
   dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
                      FOS_PATHMUSTEXIST);
-  dialog->SetTitle(importing ? L"Choose a file to import"
-                   : sending ? L"Choose a file to send"
-                             : L"Attach a file");
-  dialog->SetOkButtonLabel(importing || sending ? L"Choose" : L"Attach");
+  dialog->SetTitle(restoring   ? L"Choose a backup to restore"
+                   : importing ? L"Choose a file to import"
+                   : sending   ? L"Choose a file to send"
+                               : L"Attach a file");
+  dialog->SetOkButtonLabel(restoring || importing || sending ? L"Choose"
+                                                             : L"Attach");
   const HRESULT shown = dialog->Show(owner);
   std::string path;
   IShellItem* item = nullptr;
@@ -184,12 +188,13 @@ void PickFile(HWND owner,
   }));
 }
 
-// Asks where to save an export (app/lib/transfer.dart), suggesting `name`,
-// with Windows' own dialog, which asks before replacing a file that's
-// there: its path, or null when the person gave up. The core writes the
-// file itself.
+// Asks where to save an export (app/lib/transfer.dart), or a local vault's
+// backup (`backup`; app/lib/local_vault.dart), suggesting `name`, with
+// Windows' own dialog, which asks before replacing a file that's there: its
+// path, or null when the person gave up. The core writes the file itself.
 void SaveFile(HWND owner,
               const std::string& name,
+              bool backup,
               flutter::MethodResult<EncodableValue>& result) {
   IFileSaveDialog* dialog = nullptr;
   if (FAILED(::CoCreateInstance(CLSID_FileSaveDialog, nullptr,
@@ -202,7 +207,7 @@ void SaveFile(HWND owner,
   dialog->GetOptions(&options);
   dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT |
                      FOS_PATHMUSTEXIST);
-  dialog->SetTitle(L"Save your export");
+  dialog->SetTitle(backup ? L"Save a backup" : L"Save your export");
   dialog->SetOkButtonLabel(L"Save");
   const std::wstring wide_name = Utf16FromUtf8(name);
   if (!wide_name.empty()) {
@@ -295,7 +300,8 @@ bool FlutterWindow::OnCreate() {
             std::get_if<flutter::EncodableMap>(call.arguments());
         if (call.method_name() == "pickFile") {
           PickFile(GetHandle(), FlagAt(arguments, "send"),
-                   FlagAt(arguments, "import"), *result);
+                   FlagAt(arguments, "import"), FlagAt(arguments, "restore"),
+                   *result);
         } else if (call.method_name() == "saveFile") {
           std::string name;
           if (arguments) {
@@ -307,7 +313,7 @@ bool FlutterWindow::OnCreate() {
               }
             }
           }
-          SaveFile(GetHandle(), name, *result);
+          SaveFile(GetHandle(), name, FlagAt(arguments, "backup"), *result);
         } else {
           result->NotImplemented();
         }
