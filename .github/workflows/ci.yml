@@ -102,6 +102,46 @@ jobs:
           cargo clippy --locked --all-targets --features fixtures -- -D warnings
           cargo test --locked
 
+  # Removed checks for piece 8 (local-vault-pin's pull request has the
+  # table): each new check in the core taken out in turn, with the tests
+  # that should catch it, split over shards. This branch only.
+  removed-checks:
+    name: Removed checks (core, shard ${{ matrix.shard }} of 11)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The OS secret store's and TLS headers
+        timeout-minutes: 10
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config
+      - name: Install the pinned Rust toolchains
+        run: |
+          rustup toolchain install
+          (cd ../agent && rustup toolchain install)
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            core
+            agent
+      - name: The agent's test build, for the core's agent tests
+        working-directory: agent
+        run: cargo build --locked --features test-authenticator
+      - name: Each check taken out in turn
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: |
+          export PB_TEST_AGENT="$GITHUB_WORKSPACE/agent/target/debug/passbundle-agent"
+          python3 ../tools/removed-checks.py ${{ matrix.shard }} 11
   real-browsers:
     # Importing from real browsers (browsers/tests/real_browsers.rs): the
     # runner's own Chrome and Firefox each save made-up passwords
