@@ -1601,7 +1601,7 @@ class VaultScreenState extends State<VaultScreen> {
   /// due: "Save a backup" and "Not now".
   Widget? get backupBanner => widget.local && backupStatus['remind'] == true
       ? BackupReminder(
-          lastBackup: backupStatus['lastBackup'],
+          lastBackup: null,
           onSave: saveTheBackup,
           onNotNow: () {
             final answer = widget.core.localBackupNotNow(Core.account);

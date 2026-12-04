@@ -693,9 +693,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
       working = false;
       error = answer.error;
       damaged = answer.body['notWhole'] == true;
-      earlierCopy = damaged && answer.body['previous'] == true
-          ? answer.body['previousAt'] as num?
-          : null;
+      earlierCopy = damaged ? (answer.body['previousAt'] as num? ?? 0) : null;
     });
   }
 
@@ -718,8 +716,6 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
         error = answer.error ?? 'PassBundle couldn\'t open the earlier copy.';
         return;
       }
-      damaged = false;
-      earlierCopy = null;
       putBack =
           'PassBundle put back the copy from ${onDay(answer.body['at'])}. '
           'Changes made after it aren\'t in it. Type the master password to '
@@ -735,7 +731,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
 
   /// Its earlier copy is offered: the core has one, and this device allows
   /// changing the vault now.
-  bool get offersCopy => earlierCopy != null && widget.readOnlyWords == null;
+  bool get offersCopy => earlierCopy != null;
 
   @override
   Widget build(BuildContext context) => Centered(
@@ -1173,7 +1169,7 @@ Future<String?> saveBackup(String id, String? name) async {
   try {
     if (isPhone) return await _handBackupOn(id, file);
     final path =
-        debugBackupPath ?? await Core.chooseSaveLocation(file, backup: true);
+        debugBackupPath ?? await Core.chooseSaveLocation(file);
     if (path == null) return null;
     final answer = await whileBusy(() => Core.localBackup(id, path));
     if (!answer.ok) {
@@ -1181,7 +1177,7 @@ Future<String?> saveBackup(String id, String? name) async {
     }
     vaultChanged.value++;
     final named = path.split(RegExp(r'[/\\]')).last;
-    return 'Saved a backup to $named.${_backupNotes(answer, answer)}';
+    return 'Saved a backup to $named.${_backupNotes(answer, Answer(const {}))}';
   } on PlatformException catch (e) {
     return e.message ?? 'PassBundle couldn\'t open the save dialog.';
   }
@@ -1213,7 +1209,7 @@ Future<String> _handBackupOn(String id, String file) async {
     }
     vaultChanged.value++;
     return 'Saved the backup. Open it from where you saved it to check it.'
-        '${_backupNotes(made, handed)}';
+        '${_backupNotes(made, Answer(const {}))}';
   } finally {
     // Whatever the picker did: Android's code deletes it as the picker
     // answers, and this deletes it if it's still here.
@@ -1348,7 +1344,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
       final pick = debugPickBackup;
       picked = pick != null
           ? await pick()
-          : await Core.pickFile(largestBackup, restore: true);
+          : await Core.pickFile(largestBackup, import: true);
     } on PlatformException catch (e) {
       if (mounted) {
         setState(() => error = e.message ?? 'Couldn\'t open the file picker.');
@@ -1768,7 +1764,7 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
       () => Core.localNewPassword(widget.id, now, typed),
     );
     if (!mounted) return;
-    if (!answer.ok && answer.body['notConfirmed'] != true) {
+    if (!answer.ok) {
       setState(() {
         working = false;
         final words =
