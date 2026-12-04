@@ -307,13 +307,20 @@ pub fn made_for(protected_user_key: &str) -> String {
 }
 
 /// The account's `pin.json`: the record sealed to the device, the count of
-/// wrong tries in a row, and what the PIN was made for.
+/// wrong tries in a row, and what the PIN was made for. A local vault's
+/// keeps the vault id the PIN was made for too (`for_vault`), which an
+/// account's never has, so an account's file is as it was.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Kept {
     version: u32,
     pub wrong_tries: u32,
     made_for: String,
+    /// A local vault's id as its file has it, when the PIN was made
+    /// (DESIGN.md in the meta repo, "PIN and biometrics (piece 8)"): the
+    /// one its wrapping key uses, never the file's word for it at unlock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_id: Option<String>,
     /// The record, sealed to the device, in base64.
     sealed: String,
 }
@@ -324,14 +331,38 @@ impl Kept {
             version: VERSION,
             wrong_tries: 0,
             made_for: made_for(protected_user_key),
+            vault_id: None,
             sealed: STANDARD.encode(sealed),
+        }
+    }
+
+    /// A local vault's: made for its header's `key` (as text) and its id.
+    pub fn for_vault(header_key: &str, vault_id: &str, sealed: &[u8]) -> Kept {
+        Kept {
+            vault_id: Some(vault_id.to_owned()),
+            ..Kept::new(header_key, sealed)
         }
     }
 
     /// The account's kept PIN, if it has one this version reads.
     pub fn read(store: &Store) -> Option<Kept> {
-        let kept: Kept = serde_json::from_str(&store.read(FILE)?).ok()?;
+        Kept::parse(&store.read(FILE)?)
+    }
+
+    /// A kept PIN's file, if this version reads it.
+    pub fn parse(text: &str) -> Option<Kept> {
+        let kept: Kept = serde_json::from_str(text).ok()?;
         (kept.version == VERSION).then_some(kept)
+    }
+
+    /// The file's text.
+    pub fn text(&self) -> String {
+        serde_json::to_string(self).expect("a kept PIN is JSON")
+    }
+
+    /// The vault id a local vault's PIN was made for; None for an account's.
+    pub fn vault_id(&self) -> Option<&str> {
+        self.vault_id.as_deref()
     }
 
     /// Whether the account has a PIN file at all, readable or not.
@@ -340,10 +371,7 @@ impl Kept {
     }
 
     pub fn write(&self, store: &Store) -> Result<()> {
-        store.write(
-            FILE,
-            &serde_json::to_string(self).expect("a kept PIN is JSON"),
-        )
+        store.write(FILE, &self.text())
     }
 
     /// Whether the PIN was made for the account's keys as the sync has them
