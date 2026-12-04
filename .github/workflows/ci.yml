@@ -803,6 +803,8 @@ jobs:
         working-directory: app
         run: |
           export PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}"
+          # Every patch, whatever one before it did.
+          set +e +o pipefail
           for patch in ../removed-checks/*.patch; do
             name=$(basename "$patch" .patch)
             test=$(sed -n 's/^Test: //p' "$patch" | head -1)
@@ -815,10 +817,10 @@ jobs:
               echo "REMOVED-CHECKS: $name NOT CAUGHT ($test passed)"
             elif grep -qE '^lib/.*\.dart:[0-9]+:[0-9]+: Error' "$log"; then
               echo "REMOVED-CHECKS: $name DIDN'T COMPILE"
-              grep -m3 -E 'Error' "$log"
+              grep -m3 -E 'Error' "$log" || true
             else
               echo "REMOVED-CHECKS: $name caught by \"$test\""
-              grep -m2 -E 'Expected:|Actual:|Never showed up|Never went|Which:' "$log" | sed 's/^/    /'
+              grep -m2 -E 'Expected:|Actual:|Never showed up|Never went|Which:|Bad state|Exception' "$log" | sed 's/^/    /' || true
             fi
             git -C .. apply -R "removed-checks/$name.patch"
           done
