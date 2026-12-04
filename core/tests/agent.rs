@@ -589,6 +589,26 @@ fn a_local_vault_keeps_its_own_key_under_its_id_here_beside_an_account_with_its_
     accounts.local_open(id, &password).unwrap();
     assert_eq!(accounts.local_biometric_status(id).unwrap(), Status::SetUp);
 
+    // A new master password set elsewhere (the vectors' save 5): the old key
+    // isn't taken, and goes once the new master password opens the vault.
+    accounts.lock(id);
+    let changed = b64(&v["newPassword"]["save5"]["file"]);
+    std::fs::write(dir.join("local").join(id).join("vault"), &changed).unwrap();
+    agent.answers(&[true]);
+    assert!(accounts
+        .local_biometric_unlock(id, "Windows Hello")
+        .is_err());
+    assert_eq!(accounts.local_biometric_status(id).unwrap(), Status::SetUp);
+    let password = b64(&v["newPassword"]["passwordBytes"]);
+    accounts.local_open(id, &password).unwrap();
+    assert_eq!(
+        accounts.local_biometric_status(id).unwrap(),
+        Status::NotSetUp
+    );
+    assert_eq!(agent.connect(vault_id).status().unwrap(), Status::SetUp);
+    agent.answers(&[true]);
+    assert!(accounts.local_biometric_enroll(id).unwrap());
+
     // A new master password removes the vault's own, and only its own.
     let new = "Hx7$kTq2-Rn5!wBz8mc pacific";
     accounts

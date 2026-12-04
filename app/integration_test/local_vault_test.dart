@@ -519,4 +519,130 @@ void main() {
       backups.deleteSync(recursive: true);
     },
   );
+  // Its PIN and biometrics (piece 8; DESIGN.md in the meta repo, "PIN and
+  // biometrics (piece 8)"): on Android's emulator a PIN sealed with the
+  // Keystore's own key, biometrics with the debug build's stand-in for the
+  // prompt (the real one is checked by hand), each under this device's id
+  // for the vault, and both gone with the vault. On Linux, where there's no
+  // PIN or biometrics, the core's test hooks stand in for a device that can
+  // seal, so the PIN's way runs under strace too.
+  testWidgets(
+    'a PIN and biometrics for a vault on this device, under its id here, gone with the vault, send nothing',
+    (tester) async {
+      if (!tester.testTextInput.isRegistered) {
+        tester.testTextInput.register();
+        addTearDown(tester.testTextInput.unregister);
+      }
+      final android = Platform.isAndroid;
+      var recording = false;
+      try {
+        Core().testNetwork(true);
+        recording = true;
+      } on ArgumentError {
+        recording = false;
+      }
+      if (!android) {
+        try {
+          Core().useDeviceSeal(true);
+        } on ArgumentError {
+          // No test hooks, and nothing to seal a PIN with.
+          return;
+        }
+        addTearDown(() => Core().useDeviceSeal(false));
+      }
+      final dir = Directory.systemTemp.createTempSync('pb-local-pin-');
+      // On Android, the phone's own store, whose seal is the Keystore's.
+      Core().openAt(dir.path, memorySecrets: !android);
+      final made = await Core.localMake('Home', composed);
+      expect(made.ok, isTrue, reason: made.error);
+      final id = made.body['id'] as String;
+      expect(
+        Core().setPreferences({'lockAfterMinutes': 15, 'lockOnSleep': false}).ok,
+        isTrue,
+      );
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      final size = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final wide = size.width >= wideWidth;
+      Future<void> lock() async {
+        await tapWhenStill(
+          tester,
+          wide ? find.text('Lock') : find.byTooltip('Lock'),
+        );
+        await pumpUntil(tester, find.text('Unlock Home'));
+      }
+
+      // A PIN, set with the master password as bytes (typed decomposed;
+      // the vault was made composed), and never in its file.
+      expect((await Core.pinStatus())['status'], 'off');
+      expect((await Core.setPin('not it at all', '2580')).ok, isFalse);
+      expect((await Core.setPin(decomposed, '2580')).ok, isTrue);
+      expect((await Core.pinStatus())['status'], 'on');
+      final pinFile = File('${dir.path}/local/$id/pin.json');
+      expect(pinFile.readAsStringSync(), isNot(contains('2580')));
+
+      // Locked: the PIN's field. A wrong one counts; the right one opens.
+      final pinField = find.byKey(const ValueKey('local-unlock-pin'));
+      Future<void> tryPin(String pin) async {
+        await tester.enterText(pinField, pin);
+        FocusManager.instance.primaryFocus?.unfocus();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tapWhenStill(tester, find.text('Unlock'));
+      }
+
+      await lock();
+      await pumpUntil(tester, pinField);
+      await tryPin('0000');
+      await pumpUntil(tester, find.text("That PIN isn't right. 4 tries left."));
+      await tryPin('2580');
+      await pumpUntil(tester, find.byType(VaultScreen));
+
+      // Biometrics, on Android: offered after the master password, turned
+      // on with the stand-in's yes, sealed under this device's id for the
+      // vault, and used.
+      String? filesDir;
+      if (android) {
+        expect(await Core.useBiometricStandIn(true), isTrue);
+        addTearDown(() => Core.useBiometricStandIn(false));
+        final method = (await Core.biometricStatus())['method'] as String;
+        filesDir = (await Core.platform.invokeMethod<String>('filesDir'))!;
+        await lock();
+        await tapWhenStill(
+          tester,
+          find.text('Use your master password instead'),
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('local-unlock-password')),
+          composed,
+        );
+        FocusManager.instance.primaryFocus?.unfocus();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tapWhenStill(tester, find.text('Unlock'));
+        await pumpUntil(tester, find.textContaining('next time?'));
+        await tapWhenStill(tester, find.text('Turn on'));
+        await pumpUntil(tester, find.text('Unlocking with $method is on.'));
+        expect(File('$filesDir/biometric-$id.sealed').existsSync(), isTrue);
+        expect((await Core.biometricStatus())['status'], 'setUp');
+        await lock();
+        await tapWhenStill(tester, find.text('Unlock with $method'));
+        await pumpUntil(tester, find.byType(VaultScreen));
+      }
+
+      // Deleted: its PIN with its folder, and its biometric key.
+      Core().lock(id);
+      final deleted = await Core.localDelete(id, composed);
+      expect(deleted.ok, isTrue, reason: deleted.error);
+      expect(pinFile.existsSync(), isFalse);
+      if (filesDir != null) {
+        expect(File('$filesDir/biometric-$id.sealed').existsSync(), isFalse);
+        expect((await Core.biometricStatus(id))['status'], 'notSetUp');
+      }
+
+      // Nothing was sent.
+      if (recording) {
+        expect(Core().testNetwork(false), isEmpty);
+      }
+      dir.deleteSync(recursive: true);
+    },
+  );
 }

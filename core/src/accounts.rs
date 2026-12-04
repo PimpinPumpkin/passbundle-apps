@@ -587,9 +587,13 @@ impl Accounts {
     /// The desktop agent, for a local vault: under its id here, never the
     /// vault id in its file (DESIGN.md in the meta repo, "PIN and biometrics
     /// (piece 8)").
+    /// Linux has no agent, so there a local vault never looks for one, and
+    /// connects to no socket for it (the strace check, DESIGN.md "Nothing on
+    /// the network", step 6): only a test's stand-in (`use_agent_at`).
     fn local_agent(&self, id: &str) -> Result<crate::agent::Agent> {
         let (address, program) = match &self.agent {
             Some(found) => found.clone(),
+            None if cfg!(target_os = "linux") => return Err(Error::NoAgent),
             None => crate::agent::Agent::installed()?,
         };
         crate::agent::Agent::connect(&address, &program, id)

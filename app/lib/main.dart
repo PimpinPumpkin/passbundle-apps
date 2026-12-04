@@ -532,11 +532,15 @@ class _PassBundleAppState extends State<PassBundleApp> {
         name: vaultName(state['name'] as String?),
         readOnlyWords: state['readOnlyWords'] as String?,
         menu: menu,
-        onUnlocked: () {
+        // Its PIN and biometrics (piece 8): the prompt by itself, as an
+        // account's lock screen has it.
+        promptBiometric: promptBiometric,
+        onPrompted: () => setState(() => biometricAsksTaken = biometricAsks),
+        onUnlocked: (withPassword) {
           if (measuring) {
             report('unlocked 0 ms, ${core.list('').length} items');
           }
-          refresh(withPassword: true);
+          refresh(withPassword: withPassword);
         },
         onDelete: () {
           final context = shownContext;
@@ -585,7 +589,9 @@ class _PassBundleAppState extends State<PassBundleApp> {
         // Measuring uses a sample vault with no server behind it, and a
         // local vault has none.
         syncOnOpen: !measuring && !local,
-        offerBiometric: withPassword && !local,
+        // After the master password, an account's or a local vault's
+        // (piece 8); a phone only (unlock_offer.dart).
+        offerBiometric: withPassword,
         start: start,
         onOpenIn: openIn,
       );

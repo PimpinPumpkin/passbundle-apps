@@ -169,12 +169,15 @@ fn a_rewritten_vault_id_counts_nothing_keeps_the_pin_and_asks_for_the_master_pas
     let other = "7b1d2c4e-55aa-4c0f-9e3b-2a6d8f1c0e94";
     assert_eq!(other.len(), vault_id.len());
     put(&sandbox, &id, &rewritten(&file, vault_id, other));
-    for _ in 0..5 {
-        assert_eq!(
-            vault.unlock_with_pin(&secrets, PIN),
-            Err(use_master_password())
-        );
-        assert_eq!(tries(&sandbox, &id), 0);
+    // Right or wrong: nothing counted.
+    for pin in [PIN, WRONG] {
+        for _ in 0..5 {
+            assert_eq!(
+                vault.unlock_with_pin(&secrets, pin),
+                Err(use_master_password())
+            );
+            assert_eq!(tries(&sandbox, &id), 0);
+        }
     }
     assert!(!vault.is_unlocked());
     assert_eq!(vault.pin_status(&secrets), PinStatus::On);
@@ -253,12 +256,14 @@ fn an_old_key_goes_only_once_the_master_password_opens_the_vault_with_another() 
     let changed = b64(&vectors()["newPassword"]["save5"]["file"]);
     put(&sandbox, &id, &changed);
     // The PIN was made for another `key`: the master password is asked
-    // for, with no try counted.
-    assert_eq!(
-        vault.unlock_with_pin(&secrets, PIN),
-        Err(use_master_password())
-    );
-    assert_eq!(tries(&sandbox, &id), 0);
+    // for, with no try counted, right or wrong.
+    for pin in [PIN, WRONG] {
+        assert_eq!(
+            vault.unlock_with_pin(&secrets, pin),
+            Err(use_master_password())
+        );
+        assert_eq!(tries(&sandbox, &id), 0);
+    }
     // So is a biometric key, the old user key.
     assert_eq!(
         vault.unlock_with_biometric_key(&saves_key(), "Windows Hello"),
@@ -501,6 +506,10 @@ fn biometrics_cant_be_turned_on_in_a_session_a_pin_opened() {
     vault.unlock_with_pin(&secrets, PIN).unwrap();
     assert!(vault.user_key_for_biometric().is_none());
     vault.lock();
+    assert!(
+        !vault.opened_with_pin(),
+        "locked, it's no session a PIN opened"
+    );
     vault.unlock(&saves_password()).unwrap();
     assert!(*vault.user_key_for_biometric().unwrap() == saves_key());
     vault.lock();
@@ -628,4 +637,24 @@ fn one_vaults_pin_never_opens_or_touches_anothers() {
         .unwrap()
         .unlock_with_pin(&*secrets, PIN)
         .unwrap();
+}
+
+#[test]
+fn a_failed_key_is_let_go_of_once_the_vault_opens_another_way() {
+    let sandbox = Sandbox::new();
+    let secrets = MemorySecretStore::default();
+    let (_, mut vault, _) = with_pin(&sandbox, &secrets);
+    // A key that isn't the vault's: kept, as its hash, until it opens.
+    let other = SymmetricKey::generate();
+    assert!(vault
+        .unlock_with_biometric_key(&other, "biometrics")
+        .is_err());
+    assert!(vault.failed_key_kept());
+    // The PIN opens it: let go of, so the master password later removes
+    // nothing for it.
+    vault.unlock_with_pin(&secrets, PIN).unwrap();
+    assert!(!vault.failed_key_kept());
+    vault.lock();
+    vault.unlock(&saves_password()).unwrap();
+    assert!(!vault.take_stale_biometric());
 }

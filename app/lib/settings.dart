@@ -21,9 +21,10 @@
 // A vault that stays on this device (local_vault.dart) has its own: its name
 // and color, when it locks, the sheet, and "Delete this vault", with the
 // device's after them; none of an account's (a server, the web vault,
-// sign-in requests, plans, websites' icons) and, before piece 8, no PIN or
-// biometrics. With them, when it was last backed up and "Save a backup", and
-// "Change master password" (the second half of piece 7). Raising its KDF
+// sign-in requests, plans, websites' icons). In it, unlocking with a PIN
+// and with biometrics, each its own (piece 8), when it was last backed up
+// and "Save a backup", and "Change master password" (the second half of
+// piece 7). Raising its KDF
 // settings comes when the app's defaults change. With any account or vault
 // shown, on computers and Android, "Restore a backup" ([RestoreScreen]).
 import 'package:flutter/material.dart';
@@ -192,15 +193,16 @@ class _SettingsListState extends State<SettingsList> {
   }
 
   Future<void> refresh() async {
-    // A local vault's PIN and biometrics come with piece 8, and autofill
-    // with piece 9: none of their rows.
-    if (widget.local) return;
-    // A PIN's row comes on its own, so the rest doesn't wait for it.
+    // A PIN's row comes on its own, so the rest doesn't wait for it. A
+    // local vault's are its own (piece 8), in "This vault"; autofill comes
+    // to it with piece 9.
     Core.pinStatus().then((next) {
       if (mounted) setState(() => pin = next);
     });
     final next = await Core.biometricStatus();
-    final trusted = await Core.trustedBrowsers();
+    final trusted = widget.local
+        ? const <Map<String, String>>[]
+        : await Core.trustedBrowsers();
     if (mounted) {
       setState(() {
         status = next;
@@ -286,7 +288,7 @@ class _SettingsListState extends State<SettingsList> {
         builder: (context) => AlertDialog(
           title: Text('Turn off unlocking with $method?'),
           content: Text(
-            ownBiometrics
+            ownBiometrics || widget.local
                 ? 'You can turn it on again here any time.'
                 : 'It turns off in your browser extension too.',
           ),
@@ -333,13 +335,12 @@ class _SettingsListState extends State<SettingsList> {
   }
 
   /// Whether unlocking with biometrics can work here at all: not on a Mac
-  /// without Touch ID, or on Linux, which say it's unsupported; and not for
-  /// a local vault before piece 8.
-  bool get unlockOffered => !widget.local && status?['status'] != 'unsupported';
+  /// without Touch ID, or on Linux, which say it's unsupported.
+  bool get unlockOffered => status?['status'] != 'unsupported';
 
   /// Whether the Unlock group has anything to show: biometrics, a PIN, or
-  /// the wait for them.
-  bool get unlockGroup => unlockOffered || pinOffered(pin);
+  /// the wait for them. A local vault has its own in "This vault".
+  bool get unlockGroup => !widget.local && (unlockOffered || pinOffered(pin));
 
   Widget unlock() {
     final status = this.status;
@@ -375,7 +376,7 @@ class _SettingsListState extends State<SettingsList> {
         onChanged: working ? null : (on) => turn(on, method),
         title: Text('Unlock with $method'),
         subtitle: Text(
-          ownBiometrics
+          ownBiometrics || widget.local
               ? 'Instead of your master password'
               : 'Also in your browser extension, which shares it',
         ),
@@ -443,10 +444,13 @@ class _SettingsListState extends State<SettingsList> {
   Widget localVault(AccountEntry? named) => SettingsGroup(
     key: const ValueKey('settings-local-vault'),
     title: 'This vault',
+    // What didn't change, where an account's Unlock group would say it.
     footer:
+        note ??
         widget.readOnlyWords ??
         'Its name and color are kept on this device, and when it locks is '
             'its own.',
+    footerColor: note == null ? null : Theme.of(context).colorScheme.error,
     children: [
       if (widget.menu == null) ...[
         ListTile(
@@ -460,6 +464,10 @@ class _SettingsListState extends State<SettingsList> {
         if (named != null)
           AccountLabelEditor(key: ValueKey(named.id), entry: named),
       ],
+      // Its own PIN and biometrics (piece 8), where this device has them; a
+      // read-only vault too, since neither is in its file.
+      if (status != null && unlockOffered) unlock(),
+      if (pinOffered(pin)) pinRow(),
       ListTile(
         key: const ValueKey('settings-sheet'),
         leading: const Icon(Icons.description_outlined),
@@ -612,7 +620,7 @@ class _SettingsListState extends State<SettingsList> {
               if (pinOffered(pin)) pinRow(),
             ],
           )
-        else if (note != null)
+        else if (note != null && !widget.local)
           // What didn't change, where the Unlock group would have said it.
           Padding(
             padding: const EdgeInsets.fromLTRB(4, 20, 4, 0),
