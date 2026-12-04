@@ -108,12 +108,26 @@ fn a_backup_restored_on_an_empty_device_is_a_vault_of_its_own_and_nothing_else_c
         fs::read(dir.join("vault")).unwrap(),
         fs::read(&backup).unwrap()
     );
-    // Nothing outside its own folder changed (`local/` is new, to hold it),
-    // and it isn't a backup.
+    // Nothing outside its own folder changed (`local/` is new, to hold it)
+    // but `local.json`, which lists it as a vault made here is listed (piece
+    // 7): as "On this device", with no name, in the first color free, and
+    // shown. It isn't a backup.
     let after = snapshot(sandbox.root());
     let folder = Path::new("app").join("local");
-    assert_eq!(outside_of(&after, &folder), before);
-    assert!(!sandbox.app().join("local.json").exists());
+    let list = Path::new("app").join("local.json");
+    assert_eq!(outside_of(&outside_of(&after, &folder), &list), before);
+    let listed: serde_json::Value =
+        serde_json::from_slice(&fs::read(sandbox.app().join("local.json")).unwrap()).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!({"vaults": [{"id": id, "tone": "sapphire"}], "shown": id}),
+    );
+    assert_eq!(device.shown(), Some(id.as_str()));
+    let summary = &device.local_summaries()[0];
+    assert_eq!(
+        (summary.name.as_deref(), summary.tone.as_str()),
+        (None, "sapphire")
+    );
     assert_eq!(device.local(&id).unwrap().last_backup(), None);
     // Opened again with its own password: only its folder is touched.
     device.lock(&id);
@@ -162,7 +176,15 @@ fn replace_over_a_newer_vault_here_keeps_it_as_a_previous_copy() {
     let local = Local::in_app_folder(&sandbox.app());
     let mut other = LocalVault::locked(&local, folder_id(&id));
     other.unlock(&typed("composed")).unwrap();
+    // Another shown meanwhile; the vault replaced is shown once it's done,
+    // keeping its name (piece 7).
+    let elsewhere = accounts
+        .make_local(&typed("composed"), "Elsewhere")
+        .unwrap();
+    assert_eq!(accounts.shown(), Some(elsewhere.as_str()));
     assert_eq!(accounts.restore(&id).unwrap(), id);
+    assert_eq!(accounts.shown(), Some(id.as_str()));
+    assert_eq!(accounts.local_name(&id).as_deref(), Some("Mine"));
     assert!(accounts.local(&id).unwrap().is_unlocked());
     assert_eq!(names(&mut accounts, &id), ["Mail"]);
     // The vault here is `previous-1`, byte for byte, and the backup's body

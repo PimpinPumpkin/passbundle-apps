@@ -422,8 +422,10 @@ fn every_call_on(on: &On, walked: &mut Walked) {
         }
         let mut put = |name: &str, ptr: *mut c_char| walked.put(name, answer(ptr));
 
-        // Across every account.
+        // Across every account. All accounts lists the vault's own items,
+        // as its own list has them now (a local vault's from piece 7).
         put("pb_accounts", pb_accounts());
+        put("pb_list beside pb_list_all", pb_list(id, none.as_ptr()));
         put("pb_list_all", pb_list_all(none.as_ptr()));
         let passkey = c(&json!({
             "rpId": "walk.example.test",
@@ -971,6 +973,8 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             "pb_local_restore as its own",
             answer(pb_local_restore(none.as_ptr())),
         );
+        // Listed as a vault made here is, with no name, and shown (piece 7).
+        walked.put("pb_accounts after pb_local_restore", answer(pb_accounts()));
         // Deleted without its master password (piece 7): only with its
         // name ("On this device": restoring lists no name) and "delete".
         let own = c(walked.get("pb_local_restore as its own")["id"]
@@ -1137,6 +1141,23 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
     assert_eq!(never["here"], Value::Null);
     let own = get("pb_local_restore as its own")["id"].as_str().unwrap();
     assert!(own.len() == 32 && own != id);
+    let after = get("pb_accounts after pb_local_restore");
+    assert_eq!(after["active"], json!(own), "{after}");
+    let restored = after["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == json!(own))
+        .unwrap();
+    assert_eq!(
+        (
+            restored["local"].clone(),
+            restored["name"].clone(),
+            restored["state"].clone()
+        ),
+        (json!(true), Value::Null, json!("unlocked")),
+        "{after}"
+    );
     assert_eq!(get("pb_state")["state"], "unlocked");
     assert_eq!(get("pb_state")["local"], true);
     assert_eq!(get("pb_preferences")["lockAfterMinutes"], 15);
@@ -1233,8 +1254,20 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         .all(|v| v["readOnly"].is_null() && v["server"].is_null()));
     assert_eq!(get("pb_switch")["active"], json!(id));
     assert_eq!(get("pb_switch")["local"], true);
-    assert_eq!(get("pb_list_all"), &json!([]));
-    // Passkeys and All accounts are accounts' until pieces 7 and 9.
+    // All accounts: the local vault's own items, each with its id, and
+    // nothing of the vault found as the app opened, which is locked. Its
+    // items are only read: nothing was recorded (above).
+    let own_list: Vec<&Value> = get("pb_list beside pb_list_all")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["id"])
+        .collect();
+    let all = get("pb_list_all").as_array().unwrap();
+    assert!(!own_list.is_empty());
+    assert_eq!(all.iter().map(|i| &i["id"]).collect::<Vec<_>>(), own_list);
+    assert!(all.iter().all(|i| i["account"] == json!(id)), "{all:?}");
+    // Passkeys are accounts' until piece 9.
     assert_eq!(get("pb_passkeys")["signedOut"], true);
 
     // What refuses a local vault, with its reason.

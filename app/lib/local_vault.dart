@@ -10,11 +10,12 @@
 // `_withBytes`), and the fields are cleared once it has it. Nothing here is
 // on the iPhone until piece 11.
 //
-// The second half of piece 7 adds, each where its note says: saving a
-// backup and its reminders, restoring (on the first screen and in
-// Settings), a local vault's own Settings (the last backup, a new master
-// password, stronger KDF settings), "Checking it's remembered", "All
-// accounts" with a local vault's items, and asking where a new item goes.
+// The second half of piece 7 ("The second half" there): saving a backup with
+// Export's pickers, and the reminder to; restoring one with Import's, on a
+// page of its own; and a new master password. All accounts with a local
+// vault's items and asking where a new item goes are vault.dart's and
+// accounts.dart's. Raising the KDF settings waits for the app's defaults to
+// change, and "Checking it's remembered" is piece 8's.
 import 'dart:async';
 import 'dart:io';
 
@@ -25,6 +26,7 @@ import 'accounts.dart';
 import 'core.dart';
 import 'secret_copy.dart';
 import 'theme.dart';
+import 'transfer.dart' show vaultChanged;
 import 'updates.dart';
 import 'vault.dart' show madeOn;
 import 'widgets.dart';
@@ -98,11 +100,15 @@ class FirstScreen extends StatefulWidget {
     required this.onSignIn,
     required this.onCreate,
     required this.onLocal,
+    this.onRestore,
   });
 
   final VoidCallback onSignIn;
   final VoidCallback onCreate;
   final VoidCallback onLocal;
+
+  /// "Restore a backup" ([RestoreScreen]).
+  final VoidCallback? onRestore;
 
   @override
   State<FirstScreen> createState() => _FirstScreenState();
@@ -141,8 +147,17 @@ class _FirstScreenState extends State<FirstScreen> {
             textAlign: TextAlign.center,
             style: muted,
           ),
+          if (widget.onRestore case final restore?) ...[
+            const SizedBox(height: 10),
+            TextButton(
+              key: const ValueKey('first-restore'),
+              onPressed: restore,
+              child: const Text('Restore a backup'),
+            ),
+          ],
         ] else
-          // Not allowed here: why, in the core's words, in its place.
+          // Not allowed here: why, in the core's words, in the place of
+          // making one and of restoring one.
           Text(
             allowed['words'] as String? ??
                 'Vaults that are only on this device aren\'t allowed here.',
@@ -150,7 +165,6 @@ class _FirstScreenState extends State<FirstScreen> {
             textAlign: TextAlign.center,
             style: muted,
           ),
-        // The second half of piece 7: "Restore a backup" goes here.
       ],
     );
   }
@@ -208,10 +222,12 @@ class _MakeVaultScreenState extends State<MakeVaultScreen> {
   bool working = false;
   String? error;
 
-  /// Made: its id, and what's said under the sheet's button.
+  /// Made: its id, and what's said under the sheet's and the backup's
+  /// buttons.
   String? made;
   String? labelNote;
   String? sheetNote;
+  String? backupNote;
 
   @override
   void initState() {
@@ -549,8 +565,22 @@ class _MakeVaultScreenState extends State<MakeVaultScreen> {
           const SizedBox(height: 10),
           Text(said, style: muted),
         ],
-        // The second half of piece 7: the offer to save the first backup
-        // goes here.
+        // The first backup, offered at once: it's the only way to get the
+        // vault back if this device is lost.
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+          key: const ValueKey('ready-backup'),
+          onPressed: () async {
+            final said = await saveBackup(made!, name.text.trim());
+            if (mounted) setState(() => backupNote = said);
+          },
+          icon: const Icon(Icons.save_alt_rounded, size: 18),
+          label: const Text('Save a backup'),
+        ),
+        if (backupNote case final said?) ...[
+          const SizedBox(height: 6),
+          Text(said, key: const ValueKey('ready-backup-note'), style: muted),
+        ],
         const SizedBox(height: 20),
         FilledButton(
           key: const ValueKey('open-vault'),
@@ -597,7 +627,11 @@ Future<String?> saveSheet() async {
 /// master password (as bytes; no PIN or biometrics before piece 8, and no
 /// hint), with the core's words for a wrong one. Where local vaults aren't
 /// allowed, the words for one that's here. Switch account with others
-/// here, and Delete this vault where an account's has Sign out.
+/// here, and Delete this vault where an account's has Sign out. A vault
+/// whose file the core says isn't whole (`notWhole`, whatever password is
+/// typed) offers restoring a backup ([AccountsMenu.onRestore]), or where
+/// that isn't allowed, says why; its earlier copies need a call the core
+/// doesn't have yet (`Local::use_previous` isn't on the bridge).
 class LocalUnlockScreen extends StatefulWidget {
   const LocalUnlockScreen({
     super.key,
@@ -624,6 +658,9 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   bool working = false;
   bool hidden = true;
 
+  /// The core said its file isn't whole: restoring a backup is offered.
+  bool damaged = false;
+
   @override
   void dispose() {
     password.clear();
@@ -647,8 +684,15 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
     setState(() {
       working = false;
       error = answer.error;
+      damaged = answer.body['notWhole'] == true;
     });
   }
+
+  /// Where this device doesn't allow restoring one, the core's words.
+  String? get notAllowed => widget.menu?.newVaultWords;
+
+  /// Restoring a backup ([RestoreScreen]), where the app has local vaults.
+  VoidCallback? get restore => widget.menu?.onRestore;
 
   @override
   Widget build(BuildContext context) => Centered(
@@ -693,8 +737,27 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
           style: TextStyle(color: context.colors.muted, fontSize: 13),
         ),
       ],
-      // The second half of piece 7: a vault that doesn't open offers its
-      // earlier copies and restoring a backup here.
+      // A vault that doesn't open: restoring a backup where it's allowed,
+      // else why not (once: a read-only vault's words above say it).
+      if (damaged && notAllowed != null && widget.readOnlyWords == null)
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: Text(
+            notAllowed ?? '',
+            key: const ValueKey('local-restore-off'),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: context.colors.muted, fontSize: 13),
+          ),
+        )
+      else if (damaged && notAllowed == null && restore != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: OutlinedButton(
+            key: const ValueKey('local-restore'),
+            onPressed: working ? null : restore,
+            child: const Text('Restore a backup'),
+          ),
+        ),
       if (widget.menu case final menu? when menu.several)
         TextButton(
           onPressed: working
@@ -733,31 +796,41 @@ class ReadOnlyBanner extends StatelessWidget {
 /// Asks before deleting a local vault, and deletes it: with its master
 /// password and its name typed, or, for someone who has forgotten the
 /// password, its name and "delete", which the core checks. Says when it was
-/// last backed up on this device. True once it's deleted.
+/// last backed up on this device, and while it's [open], offers saving a
+/// backup first. True once it's deleted.
 Future<bool> askToDeleteVault(
   BuildContext context, {
   required String id,
   required String name,
+  bool open = false,
 }) async =>
     await showDialog<bool>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _DeleteVaultDialog(id: id, name: name),
+      builder: (_) => _DeleteVaultDialog(id: id, name: name, open: open),
     ) ==
     true;
 
 class _DeleteVaultDialog extends StatefulWidget {
-  const _DeleteVaultDialog({required this.id, required this.name});
+  const _DeleteVaultDialog({
+    required this.id,
+    required this.name,
+    required this.open,
+  });
 
   final String id;
   final String name;
+
+  /// Unlocked: "Save a backup first" is offered (a locked vault's can't be
+  /// saved until it's opened).
+  final bool open;
 
   @override
   State<_DeleteVaultDialog> createState() => _DeleteVaultDialogState();
 }
 
 class _DeleteVaultDialogState extends State<_DeleteVaultDialog> {
-  late final Map<String, dynamic> backup = Core().localBackupStatus(widget.id);
+  late Map<String, dynamic> backup = Core().localBackupStatus(widget.id);
   final password = TextEditingController();
   final typedName = TextEditingController();
   final word = TextEditingController();
@@ -766,6 +839,9 @@ class _DeleteVaultDialogState extends State<_DeleteVaultDialog> {
   bool forgotten = false;
   bool working = false;
   String? error;
+
+  /// What saving a backup first said.
+  String? backupNote;
 
   @override
   void dispose() {
@@ -781,13 +857,16 @@ class _DeleteVaultDialogState extends State<_DeleteVaultDialog> {
   bool get named =>
       typedName.text.trim().toLowerCase() == widget.name.toLowerCase();
 
-  String get lastBackup {
-    final at = backup['lastBackup'];
-    if (at is! num) return 'It was never backed up on this device.';
-    final when = madeOn(
-      DateTime.fromMillisecondsSinceEpoch(at.toInt()).toIso8601String(),
-    );
-    return 'Last backed up on this device on $when.';
+  /// "Save a backup first": then the line about the last one says it.
+  Future<void> backUpFirst() async {
+    setState(() => working = true);
+    final said = await saveBackup(widget.id, widget.name);
+    if (!mounted) return;
+    setState(() {
+      working = false;
+      backupNote = said;
+      backup = Core().localBackupStatus(widget.id);
+    });
   }
 
   Future<void> delete() async {
@@ -840,9 +919,27 @@ class _DeleteVaultDialogState extends State<_DeleteVaultDialog> {
                   style: muted,
                 ),
                 const SizedBox(height: 8),
-                Text(lastBackup, key: const ValueKey('last-backup'), style: muted),
-                // The second half of piece 7: "Save a backup first" goes
-                // here, before the fields.
+                Text(
+                  lastBackupWords(backup),
+                  key: const ValueKey('last-backup'),
+                  style: muted,
+                ),
+                if (widget.open) ...[
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('backup-first'),
+                      onPressed: working ? null : backUpFirst,
+                      icon: const Icon(Icons.save_alt_rounded, size: 18),
+                      label: const Text('Save a backup first'),
+                    ),
+                  ),
+                  if (backupNote case final said?) ...[
+                    const SizedBox(height: 6),
+                    Text(said, key: const ValueKey('backup-first-note'), style: muted),
+                  ],
+                ],
                 const SizedBox(height: 12),
                 TextField(
                   key: const ValueKey('delete-password'),
@@ -915,6 +1012,873 @@ class _DeleteVaultDialogState extends State<_DeleteVaultDialog> {
           style: dangerButton(context),
           onPressed: ready && !working ? delete : null,
           child: const Text('Delete'),
+        ),
+      ],
+    );
+  }
+}
+
+// Backups (DESIGN.md in the meta repo, "The screens (piece 7)", "The second
+// half"): saved with Export's pickers and no master password, the reminder
+// to save one, and when the last one was.
+
+/// The largest a vault's file can be, a backup's attachments included: its
+/// signature, version, and header's length, a header of 4,096 bytes, its
+/// checksum and MAC, a 64 MiB body, and 2 GiB of attachments (DESIGN.md in
+/// the meta repo, "The file"). A phone's picker copies no more than this.
+const largestBackup = 8 + 4 + 4 + 4096 + 32 + 32 + 67108864 + 2147483648;
+
+/// Tests only: a computer's save dialog for a backup, answered with this
+/// path in place of asking. Null is the dialog.
+@visibleForTesting
+String? debugBackupPath;
+
+/// Tests only: a phone's picker, handed the backup at its path, in place of
+/// the picker: true if it kept it (a test copies it where it wants it
+/// first). Null is the picker.
+@visibleForTesting
+Future<bool> Function(String path)? debugHandOn;
+
+/// Tests only: the file a picker answers for a backup to restore (`{path,
+/// name}`, or null for none chosen), in place of the picker. Null is the
+/// picker.
+@visibleForTesting
+Future<Map<String, dynamic>?> Function()? debugPickBackup;
+
+/// A backup's file name: "Home backup 2026-12-03.pbvault", keeping only the
+/// name's letters, marks, digits, spaces, hyphens, and underscores (or
+/// "PassBundle" where none are left), so a name never makes a path.
+String backupFileName(String? name, DateTime now) {
+  final kept = vaultName(name)
+      .replaceAll(RegExp(r'[^\p{L}\p{M}\p{N} _-]', unicode: true), '')
+      .trim();
+  String two(int n) => n.toString().padLeft(2, '0');
+  final date = '${now.year}-${two(now.month)}-${two(now.day)}';
+  return '${kept.isEmpty ? 'PassBundle' : kept} backup $date.pbvault';
+}
+
+/// When a local vault was last backed up on this device, from
+/// `pb_local_backup_status`, as Settings and the delete dialog say it.
+String lastBackupWords(Map<String, dynamic> status) {
+  final at = status['lastBackup'];
+  if (at is! num) return 'It was never backed up on this device.';
+  final when = madeOn(
+    DateTime.fromMillisecondsSinceEpoch(at.toInt()).toIso8601String(),
+  );
+  return 'Last backed up on this device on $when.';
+}
+
+/// What the backup reminder says: never backed up here, or changed since
+/// the last backup ([lastBackup], milliseconds since 1970).
+String backupReminderWords(Object? lastBackup) {
+  if (lastBackup is! num) {
+    return 'Save a backup of this vault. If you lose this device or delete '
+        'the app, a backup is the only way to get it back.';
+  }
+  final when = madeOn(
+    DateTime.fromMillisecondsSinceEpoch(lastBackup.toInt()).toIso8601String(),
+  );
+  return 'This vault has changed since its last backup, on $when. Save a new one.';
+}
+
+/// Saves a backup of the open local vault [id], called [name], with no
+/// master password asked: on a computer where the save dialog says (the
+/// core never writes over a file, so a "Replace" there gets its words to
+/// choose another name); on a phone, the core writes it in the app's own
+/// folder, the phone's picker copies it where the person chooses, and it's
+/// the last backup only once the picker kept it. That copy is deleted
+/// whatever the picker did. Once it's saved, the vault reads itself again,
+/// so its reminder goes. What to say, or null when the save dialog was
+/// closed.
+Future<String?> saveBackup(String id, String? name) async {
+  final file = backupFileName(name, DateTime.now());
+  try {
+    if (isPhone) return await _handBackupOn(id, file);
+    final path = debugBackupPath ?? await Core.chooseSaveLocation(file);
+    if (path == null) return null;
+    final answer = await whileBusy(() => Core.localBackup(id, path));
+    if (!answer.ok) {
+      return answer.error ?? 'PassBundle couldn\'t save the backup there.';
+    }
+    vaultChanged.value++;
+    final named = path.split(RegExp(r'[/\\]')).last;
+    return 'Saved a backup to $named.${_backupNotes(answer, answer)}';
+  } on PlatformException catch (e) {
+    return e.message ?? 'PassBundle couldn\'t open the save dialog.';
+  }
+}
+
+/// A phone's way: written by the core in the folder Export writes in, then
+/// handed to the phone's picker, and the copy here deleted either way.
+Future<String> _handBackupOn(String id, String file) async {
+  final folder = await Core.exportFolder();
+  if (folder == null) {
+    return 'PassBundle couldn\'t make the backup on this phone. Try again.';
+  }
+  final path = '$folder/$file';
+  try {
+    final made = await whileBusy(
+      () => Core.localBackup(id, path, handOn: true),
+    );
+    if (!made.ok) return made.error ?? 'PassBundle couldn\'t make the backup.';
+    var kept = false;
+    try {
+      kept = await (debugHandOn?.call(path) ?? Core.handOnFile(path, file));
+    } on PlatformException {
+      kept = false;
+    }
+    if (!kept) return 'The backup wasn\'t saved anywhere, so PassBundle deleted it.';
+    final handed = Core().localBackupHandedOn(id);
+    if (!handed.ok) {
+      return handed.error ?? 'PassBundle couldn\'t note the backup. Make it again.';
+    }
+    vaultChanged.value++;
+    return 'Saved the backup. Open it from where you saved it to check it.'
+        '${_backupNotes(made, handed)}';
+  } finally {
+    // Whatever the picker did: Android's code deletes it as the picker
+    // answers, and this deletes it if it's still here.
+    try {
+      final left = File(path);
+      if (left.existsSync()) left.deleteSync();
+    } on FileSystemException {
+      // Gone already, or the folder with it.
+    }
+  }
+}
+
+/// What else a saved backup says: attachments it doesn't have yet (piece
+/// 12), and when the core couldn't note when it was made.
+String _backupNotes(Answer made, Answer recorded) {
+  final leftOut = (made.body['attachmentsLeftOut'] as num? ?? 0).toInt();
+  return [
+    if (leftOut == 1)
+      '1 attachment isn\'t in it: backups don\'t have attachments yet.'
+    else if (leftOut > 1)
+      '$leftOut attachments aren\'t in it: backups don\'t have attachments yet.',
+    if (recorded.body['recorded'] == false)
+      'PassBundle couldn\'t note when it was made, so Settings won\'t show it.',
+  ].map((note) => ' $note').join();
+}
+
+/// The reminder to save a backup, over a local vault's items, when the core
+/// says it's due (`pb_local_backup_status`'s `remind`): "Save a backup" and
+/// "Not now", which waits a week.
+class BackupReminder extends StatelessWidget {
+  const BackupReminder({
+    super.key,
+    required this.lastBackup,
+    required this.onSave,
+    required this.onNotNow,
+  });
+
+  /// When the last backup was (milliseconds since 1970), or null for none.
+  final Object? lastBackup;
+  final VoidCallback onSave;
+  final VoidCallback onNotNow;
+
+  @override
+  Widget build(BuildContext context) => MaterialBanner(
+    key: const ValueKey('backup-reminder'),
+    content: Text(backupReminderWords(lastBackup)),
+    leading: const Icon(Icons.save_alt_rounded),
+    actions: [
+      TextButton(
+        key: const ValueKey('backup-not-now'),
+        onPressed: onNotNow,
+        child: const Text('Not now'),
+      ),
+      TextButton(
+        key: const ValueKey('backup-save'),
+        onPressed: onSave,
+        child: const Text('Save a backup'),
+      ),
+    ],
+  );
+}
+
+/// Restoring a backup (DESIGN.md in the meta repo, "The screens (piece 7)",
+/// "Restoring"), a page of its own, one step at a time: the file, picked
+/// with the pickers Import uses and checked whole by the core; its master
+/// password, as bytes; then what it is, and "Restore" as a vault of its
+/// own, or with a vault here that's a copy of it, both, and "Replace" where
+/// the core allows it. Where this device doesn't allow local vaults, the
+/// core's words and the way back. Leaving at any step lets the core let go
+/// of the backup it holds (`pb_local_restore_cancel`), and on a phone
+/// deletes the picker's copy. [onRestored] with the vault restored, which
+/// the core shows; [onCancel] with nothing restored.
+class RestoreScreen extends StatefulWidget {
+  const RestoreScreen({
+    super.key,
+    required this.onRestored,
+    required this.onCancel,
+  });
+
+  final ValueChanged<String> onRestored;
+  final VoidCallback onCancel;
+
+  @override
+  State<RestoreScreen> createState() => _RestoreScreenState();
+}
+
+enum _Restoring { choosing, password, shown }
+
+class _RestoreScreenState extends State<RestoreScreen> {
+  final core = Core();
+  late final Map<String, dynamic> allowed = core.localVaultsAllowed();
+  final password = TextEditingController();
+  _Restoring step = _Restoring.choosing;
+  bool hidden = true;
+  bool working = false;
+  String? error;
+
+  /// The file chosen, and whether a phone's picker copied it into the
+  /// app's cache, to delete.
+  String? path;
+  String? fileName;
+  bool copied = false;
+
+  /// What the core says it is, once it's open, and the vault here that's
+  /// a copy of it, as the account menu lists it.
+  Map<String, dynamic> opened = const {};
+  AccountEntry? here;
+
+  @override
+  void dispose() {
+    password.clear();
+    password.dispose();
+    // Left at any step: the core lets go of the backup, and a phone's copy
+    // goes. After a restore the core has let go already.
+    core.localRestoreCancel();
+    if (copied) unawaited(Core.forgetPicked());
+    super.dispose();
+  }
+
+  /// Deletes a phone's copy of the file: once the core has read it, or it
+  /// isn't a vault.
+  void forgetCopy() {
+    if (!copied) return;
+    copied = false;
+    unawaited(Core.forgetPicked());
+  }
+
+  Future<void> choose() async {
+    setState(() => error = null);
+    Map<String, dynamic>? picked;
+    try {
+      final pick = debugPickBackup;
+      picked = pick != null
+          ? await pick()
+          : await Core.pickFile(largestBackup, import: true);
+    } on PlatformException catch (e) {
+      if (mounted) {
+        setState(() => error = e.message ?? 'Couldn\'t open the file picker.');
+      }
+      return;
+    }
+    if (!mounted || picked == null) return;
+    if (picked['tooLarge'] == true) {
+      setState(() => error = 'That file is larger than a vault can be.');
+      return;
+    }
+    if (picked['error'] case final String words) {
+      setState(() => error = words);
+      return;
+    }
+    final at = picked['path'] as String?;
+    if (at == null) return;
+    final name = picked['name'] as String? ?? at.split(RegExp(r'[/\\]')).last;
+    copied = isPhone && debugPickBackup == null;
+    setState(() => working = true);
+    final whole = await whileBusy(() => Core.localRestoreCheck(at));
+    if (!mounted) return;
+    if (!whole.ok) {
+      forgetCopy();
+      setState(() {
+        working = false;
+        error = whole.error ?? 'PassBundle couldn\'t read that file.';
+      });
+      return;
+    }
+    setState(() {
+      working = false;
+      path = at;
+      fileName = name;
+      step = _Restoring.password;
+    });
+  }
+
+  Future<void> open() async {
+    final at = path;
+    if (at == null || working || password.text.isEmpty) return;
+    final typed = password.text;
+    password.clear();
+    setState(() {
+      working = true;
+      error = null;
+    });
+    final answer = await whileBusy(() => Core.localRestoreOpen(at, typed));
+    if (!mounted) {
+      // Left while it opened: let go of what it holds now.
+      if (answer.ok) core.localRestoreCancel();
+      return;
+    }
+    if (!answer.ok) {
+      setState(() {
+        working = false;
+        error = answer.error ?? 'That master password doesn\'t open this backup.';
+      });
+      return;
+    }
+    // The core holds the file open now: a phone's copy can go.
+    forgetCopy();
+    final copy = answer.body['here'] as Map?;
+    setState(() {
+      working = false;
+      opened = answer.body;
+      here = copy == null ? null : listedHere(copy['id'] as String);
+      step = _Restoring.shown;
+    });
+  }
+
+  /// "Restore", or "Replace" the vault here ([replace], its id).
+  Future<void> restore([String replace = '']) async {
+    setState(() {
+      working = true;
+      error = null;
+    });
+    final answer = await whileBusy(() => Core.localRestore(replace));
+    if (!mounted) return;
+    if (!answer.ok) {
+      setState(() {
+        working = false;
+        error = answer.error ?? 'PassBundle couldn\'t restore the backup.';
+      });
+      return;
+    }
+    widget.onRestored(answer.body['id'] as String);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = TextStyle(color: context.colors.muted, height: 1.35);
+    if (allowed['allowed'] != true) {
+      // Not allowed here: why, in the core's words, and the way back.
+      return Centered(
+        children: [
+          heading(context, 'Restore a backup', null),
+          Text(
+            allowed['words'] as String? ?? '',
+            key: const ValueKey('restore-off'),
+            style: muted,
+          ),
+          const SizedBox(height: 16),
+          TextButton(onPressed: widget.onCancel, child: const Text('Back')),
+        ],
+      );
+    }
+    final said = error;
+    final errorText = said == null
+        ? null
+        : Text(
+            said,
+            key: const ValueKey('restore-error'),
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          );
+    return Centered(
+      children: [
+        heading(context, 'Restore a backup', fileName),
+        ...switch (step) {
+          _Restoring.choosing => [
+            Text(
+              'Choose the backup file PassBundle saved. Its name ends in '
+              '.pbvault.',
+              style: muted,
+            ),
+            const SizedBox(height: 16),
+            if (errorText != null) ...[errorText, const SizedBox(height: 8)],
+            WorkingButton(
+              key: const ValueKey('restore-choose'),
+              label: 'Choose a file',
+              working: working,
+              onPressed: choose,
+            ),
+          ],
+          _Restoring.password => [
+            SecretCopy(
+              child: TextField(
+                key: const ValueKey('restore-password'),
+                controller: password,
+                obscureText: hidden,
+                contextMenuBuilder: SecretCopy.menu,
+                autofocus: !isPhone,
+                enabled: !working,
+                enableSuggestions: false,
+                autocorrect: false,
+                enableIMEPersonalizedLearning: false,
+                onSubmitted: (_) => open(),
+                decoration: InputDecoration(
+                  labelText: 'Its master password',
+                  errorText: said,
+                  errorMaxLines: 4,
+                  suffixIcon: IconButton(
+                    tooltip: hidden ? 'Show' : 'Hide',
+                    icon: Icon(
+                      hidden
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                    ),
+                    onPressed: () => setState(() => hidden = !hidden),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            WorkingButton(
+              key: const ValueKey('restore-open'),
+              label: 'Open',
+              working: working,
+              onPressed: open,
+            ),
+          ],
+          _Restoring.shown => shown(context, muted, errorText),
+        },
+        const SizedBox(height: 8),
+        TextButton(
+          key: const ValueKey('restore-cancel'),
+          onPressed: working ? null : widget.onCancel,
+          child: const Text('Cancel'),
+        ),
+      ],
+    );
+  }
+
+  /// What the backup is, and what can be done with it.
+  List<Widget> shown(BuildContext context, TextStyle muted, Widget? errorText) {
+    final items = _count((opened['items'] as num? ?? 0).toInt());
+    final attachments = (opened['attachments'] as num? ?? 0).toInt();
+    final missing = (opened['missing'] as num? ?? 0).toInt();
+    final here = (opened['here'] as Map?)?.cast<String, dynamic>();
+    final name = vaultName(opened['name'] as String?);
+    return [
+      Text(
+        name,
+        key: const ValueKey('restore-name'),
+        style: Theme.of(context).textTheme.titleMedium,
+      ),
+      const SizedBox(height: 4),
+      Text(
+        here == null ? items : 'This backup: $items',
+        key: const ValueKey('restore-items'),
+        style: muted,
+      ),
+      if (missing > 0) ...[
+        const SizedBox(height: 4),
+        Text(
+          '$missing of its $attachments '
+          '${attachments == 1 ? 'attachment' : 'attachments'} '
+          '${missing == 1 ? 'is' : 'are'} missing.',
+          style: muted,
+        ),
+      ],
+      // A file this device has never seen: the design's warning, word for
+      // word, from the core.
+      if (opened['warning'] case final String warning) ...[
+        const SizedBox(height: 12),
+        Text(
+          warning,
+          key: const ValueKey('restore-warning'),
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
+        ),
+      ],
+      const SizedBox(height: 16),
+      if (here == null) ...[
+        if (errorText != null) ...[errorText, const SizedBox(height: 8)],
+        WorkingButton(
+          key: const ValueKey('restore-own'),
+          label: 'Restore',
+          working: working,
+          onPressed: restore,
+        ),
+      ] else
+        ...beside(context, muted, here, errorText),
+    ];
+  }
+
+  /// A vault here is a copy of it: both, with their counts and how many
+  /// saves apart, and "Replace" where the core allows it, else its words.
+  /// There's no "Keep both".
+  List<Widget> beside(
+    BuildContext context,
+    TextStyle muted,
+    Map<String, dynamic> here,
+    Widget? errorText,
+  ) {
+    final id = here['id'] as String;
+    final entry = this.here ?? AccountEntry({'id': id, 'local': true});
+    final counted = here['items'] as num?;
+    final apart = (here['savesApart'] as num? ?? 0).toInt();
+    String saves(int n) => n == 1 ? '1 more save' : '$n more saves';
+    return [
+      Text('This vault is on this device already.', style: muted),
+      const SizedBox(height: 4),
+      Text(
+        'On this device, ${entry.label}: '
+        '${counted == null ? 'its items can\'t be counted while it\'s locked' : _count(counted.toInt())}',
+        key: const ValueKey('restore-here'),
+        style: muted,
+      ),
+      const SizedBox(height: 4),
+      Text(
+        apart > 0
+            ? 'The vault on this device has ${saves(apart)} than this backup.'
+            : apart < 0
+            ? 'This backup has ${saves(-apart)} than the vault on this device.'
+            : 'They\'re the same save.',
+        key: const ValueKey('restore-apart'),
+        style: muted,
+      ),
+      const SizedBox(height: 16),
+      if (here['mayReplace'] == true) ...[
+        Text(
+          'Replacing keeps the vault on this device as an earlier copy in '
+          'its folder.',
+          style: muted,
+        ),
+        const SizedBox(height: 8),
+        if (errorText != null) ...[errorText, const SizedBox(height: 8)],
+        WorkingButton(
+          key: const ValueKey('restore-replace'),
+          label: 'Replace',
+          working: working,
+          onPressed: () => restore(id),
+        ),
+      ] else
+        // Why not, in the core's words (D45: a backup from before a new
+        // master password), in its place.
+        Text(
+          here['why'] as String? ?? '',
+          key: const ValueKey('restore-why'),
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
+        ),
+    ];
+  }
+
+  /// The vault here, as the account menu lists it (its name): read once,
+  /// as it's shown, never while a call has the core.
+  AccountEntry? listedHere(String id) {
+    for (final a in (core.accounts()['accounts'] as List? ?? const [])) {
+      if (a is Map && a['id'] == id) {
+        return AccountEntry(Map<String, dynamic>.from(a));
+      }
+    }
+    return null;
+  }
+}
+
+/// "1 item", "12 items".
+String _count(int n) => n == 1 ? '1 item' : '$n items';
+
+/// A new master password for the local vault [id], called [name] (DESIGN.md
+/// in the meta repo, "The screens (piece 7)", "A local vault's Settings"):
+/// the design's sentence first, then the current one typed again (never a
+/// PIN), the new one twice with the core's checks as it's typed and
+/// "Suggest one"; the core sets it (`pb_local_new_password`, each as
+/// bytes). Then a backup is offered.
+Future<void> changeMasterPassword(
+  BuildContext context, {
+  required String id,
+  required String? name,
+}) => showDialog<void>(
+  context: context,
+  barrierDismissible: false,
+  builder: (_) => _NewPasswordDialog(id: id, name: name),
+);
+
+/// What changing the master password says first, word for word.
+const oldBackupsSentence =
+    'Backups you\'ve already made still open with the old password. Make a '
+    'new one and delete them.';
+
+class _NewPasswordDialog extends StatefulWidget {
+  const _NewPasswordDialog({required this.id, required this.name});
+
+  final String id;
+  final String? name;
+
+  @override
+  State<_NewPasswordDialog> createState() => _NewPasswordDialogState();
+}
+
+class _NewPasswordDialogState extends State<_NewPasswordDialog> {
+  final core = Core();
+  final current = TextEditingController();
+  final password = TextEditingController();
+  final again = TextEditingController();
+  bool hidden = true;
+  bool working = false;
+
+  /// The core's words: about the current one, the new one ("password" or
+  /// "again"), or anything else.
+  String? currentError;
+  String? problem;
+  String? problemField;
+  String? error;
+
+  /// Changed: what's said, and what saving a backup then said.
+  String? done;
+  String? backupNote;
+
+  @override
+  void dispose() {
+    for (final field in [current, password, again]) {
+      field.clear();
+      field.dispose();
+    }
+    super.dispose();
+  }
+
+  /// The core's checks as it's typed, as making a vault has them.
+  void check() {
+    final typed = password.text;
+    if (typed.isEmpty) {
+      setState(() => problem = problemField = null);
+      return;
+    }
+    final answer = core.localCheckPassword(
+      typed,
+      again.text.isEmpty ? typed : again.text,
+    );
+    setState(() {
+      problem = answer.ok ? null : answer.error;
+      problemField = answer.ok ? null : answer.body['field'] as String?;
+    });
+  }
+
+  void suggest() {
+    final suggested = core.localSuggest();
+    password.text = suggested;
+    again.text = suggested;
+    setState(() => hidden = false);
+    check();
+  }
+
+  bool get mayChange =>
+      current.text.isNotEmpty &&
+      password.text.isNotEmpty &&
+      again.text.isNotEmpty;
+
+  Future<void> change() async {
+    if (working || !mayChange) return;
+    final typed = password.text;
+    final checked = core.localCheckPassword(typed, again.text);
+    if (!checked.ok) {
+      setState(() {
+        problem = checked.error;
+        problemField = checked.body['field'] as String?;
+      });
+      return;
+    }
+    final now = current.text;
+    current.clear();
+    setState(() {
+      working = true;
+      currentError = error = null;
+    });
+    final answer = await whileBusy(
+      () => Core.localNewPassword(widget.id, now, typed),
+    );
+    if (!mounted) return;
+    if (!answer.ok && answer.body['notConfirmed'] != true) {
+      setState(() {
+        working = false;
+        final words =
+            answer.error ?? 'PassBundle couldn\'t change the master password.';
+        // A wrong current one goes under its field.
+        if (answer.body['tries'] != null) {
+          currentError = words;
+        } else {
+          error = words;
+        }
+      });
+      return;
+    }
+    password.clear();
+    again.clear();
+    final old = (answer.body['oldCopies'] as num? ?? 0).toInt();
+    setState(() {
+      working = false;
+      done = answer.ok
+          ? [
+              'Changed the master password.',
+              if (old == 1)
+                '1 earlier copy of this vault on this device still opens with the old master password, and PassBundle couldn\'t delete it.'
+              else if (old > 1)
+                '$old earlier copies of this vault on this device still open with the old master password, and PassBundle couldn\'t delete them.',
+            ].join(' ')
+          // In use, though the disk didn't confirm it: the core's words.
+          : answer.error;
+    });
+  }
+
+  Future<void> backUp() async {
+    setState(() => working = true);
+    final said = await saveBackup(widget.id, widget.name);
+    if (!mounted) return;
+    setState(() {
+      working = false;
+      backupNote = said;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = TextStyle(color: context.colors.muted, height: 1.35);
+    if (done case final said?) {
+      return AlertDialog(
+        title: const Text('Change master password'),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(said, key: const ValueKey('new-password-done')),
+              const SizedBox(height: 8),
+              Text(oldBackupsSentence, style: muted),
+              if (backupNote case final note?) ...[
+                const SizedBox(height: 8),
+                Text(note, key: const ValueKey('new-password-backup'), style: muted),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('new-password-save-backup'),
+            onPressed: working ? null : backUp,
+            child: const Text('Save a backup'),
+          ),
+          FilledButton(
+            onPressed: working ? null : () => Navigator.pop(context),
+            child: const Text('Done'),
+          ),
+        ],
+      );
+    }
+    InputDecoration secret(String label, {String? errorText}) =>
+        InputDecoration(
+          labelText: label,
+          errorText: errorText,
+          errorMaxLines: 4,
+          suffixIcon: IconButton(
+            tooltip: hidden ? 'Show' : 'Hide',
+            icon: Icon(
+              hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+            ),
+            onPressed: () => setState(() => hidden = !hidden),
+          ),
+        );
+    Widget field(
+      String key,
+      TextEditingController controller,
+      InputDecoration decoration, {
+      bool checks = false,
+    }) => SecretCopy(
+      child: TextField(
+        key: ValueKey(key),
+        controller: controller,
+        obscureText: hidden,
+        contextMenuBuilder: SecretCopy.menu,
+        enabled: !working,
+        enableSuggestions: false,
+        autocorrect: false,
+        enableIMEPersonalizedLearning: false,
+        onChanged: (_) {
+          if (checks) {
+            check();
+          } else {
+            setState(() {});
+          }
+        },
+        decoration: decoration,
+      ),
+    );
+    return AlertDialog(
+      title: const Text('Change master password'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // The design's sentence, before any field.
+              Text(
+                oldBackupsSentence,
+                key: const ValueKey('new-password-sentence'),
+                style: muted,
+              ),
+              const SizedBox(height: 12),
+              field(
+                'current-password',
+                current,
+                secret('Current master password', errorText: currentError),
+              ),
+              const SizedBox(height: 16),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('new-password-suggest'),
+                  onPressed: working ? null : suggest,
+                  icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                  label: const Text('Suggest one'),
+                ),
+              ),
+              const SizedBox(height: 12),
+              field(
+                'new-password',
+                password,
+                secret(
+                  'New master password',
+                  errorText: problemField == 'password' ? problem : null,
+                ).copyWith(helperText: 'At least 12 characters, and strong'),
+                checks: true,
+              ),
+              const SizedBox(height: 12),
+              field(
+                'new-password-again',
+                again,
+                InputDecoration(
+                  labelText: 'New master password again',
+                  errorText: problemField == 'again' && again.text.isNotEmpty
+                      ? problem
+                      : null,
+                  errorMaxLines: 3,
+                ),
+                checks: true,
+              ),
+              if (error case final said?) ...[
+                const SizedBox(height: 12),
+                Text(
+                  said,
+                  key: const ValueKey('new-password-error'),
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: working ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const ValueKey('new-password-change'),
+          onPressed: mayChange && !working ? change : null,
+          child: const Text('Change'),
         ),
       ],
     );

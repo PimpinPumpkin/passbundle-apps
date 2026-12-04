@@ -8,11 +8,12 @@ import java.io.File
 
 /**
  * Exporting a file (app/lib/transfer.dart; DESIGN.md in the meta repo,
- * "Archive, export, and import in the apps"): the core writes the export in
- * the app's cache (cacheDir/export), which only this app can read; Android's
- * own "create document" picker asks where the person wants it, the file is
- * copied there, and it's deleted at once, whatever they chose, and whenever
- * the app starts if it was left.
+ * "Archive, export, and import in the apps"), and a local vault's backup and
+ * the sheet the same way (app/lib/local_vault.dart): the core writes the
+ * export in the app's cache (cacheDir/export), which only this app can read;
+ * Android's own "create document" picker asks where the person wants it, the
+ * file is copied there, and it's deleted at once, whatever they chose, and
+ * whenever the app starts if it was left.
  */
 object ExportFile {
     const val REQUEST = 0x7a3
@@ -27,6 +28,21 @@ object ExportFile {
         val dir = folder(context)
         return if (dir.mkdirs() || dir.isDirectory) dir.absolutePath else null
     }
+
+    /**
+     * What the picker is told the file is, by its name's ending. A provider
+     * gives a name the ending of its type when the name's own ending isn't
+     * that type's, so a vault's backup (.pbvault, which has no type of its
+     * own) goes as application/octet-stream, which keeps its name as it is,
+     * and the sheet as a PDF.
+     */
+    private fun typeOf(name: String) =
+        when {
+            name.endsWith(".csv") -> "text/csv"
+            name.endsWith(".json") -> "application/json"
+            name.endsWith(".pdf") -> "application/pdf"
+            else -> "application/octet-stream"
+        }
 
     /** Deletes whatever is in the folder. */
     fun forget(context: Context) {
@@ -50,7 +66,7 @@ object ExportFile {
         val intent =
             Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = if (name.endsWith(".csv")) "text/csv" else "application/json"
+                type = typeOf(name)
                 putExtra(Intent.EXTRA_TITLE, name)
             }
         try {

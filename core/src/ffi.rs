@@ -893,9 +893,11 @@ pub unsafe extern "C" fn pb_set_account_label(
     })
 }
 
-/// What a search finds in every unlocked account (the "All accounts"
-/// place): each item's summary, as `pb_list` gives it, with its account's
-/// id on this device (`account`), by name. Nothing of a locked account.
+/// What a search finds in every unlocked account and local vault (the "All
+/// accounts" place; a local vault's from piece 7): each item's summary, as
+/// `pb_list` gives it, with its account's or vault's id on this device
+/// (`account`), by name. Nothing of a locked one. A local vault's items are
+/// only read here, never sent.
 ///
 /// # Safety
 /// `query` is null or a NUL-terminated UTF-8 string, valid for the call.
@@ -6485,8 +6487,10 @@ pub unsafe extern "C" fn pb_local_restore_open(
 /// vault of its own under a new id here (refused while a vault here is a
 /// copy of it, or five accounts and vaults are here); otherwise in place of
 /// the vault here with that id, a copy of it, which is kept as a previous
-/// copy ("Replace"). `{ok, id}`, and it's open; or the words, and the
-/// backup is still held to try again.
+/// copy ("Replace"). `{ok, id}`, and it's open and the one shown, and one
+/// restored as its own is listed in `local.json` as "On this device" in the
+/// first color free (piece 7); or the words, and the backup is still held
+/// to try again.
 ///
 /// # Safety
 /// `id` is null or a NUL-terminated UTF-8 string, for the call.

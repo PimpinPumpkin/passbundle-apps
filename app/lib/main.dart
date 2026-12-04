@@ -5,7 +5,9 @@
 // screens show one at a time. Vaults that stay on this device sit beside them
 // (local_vault.dart), and a first start, with nothing here, opens on a screen
 // that sends nothing until someone picks Sign in, Create account, or Use
-// PassBundle without an account. In a build with
+// PassBundle without an account. Restoring a backup of one is a page of its
+// own (local_vault.dart, RestoreScreen), from the first screen, Settings, and
+// a damaged vault's lock screen. In a build with
 // test hooks (core.dart, testHooks; never a release), PB_MEASURE=1 unlocks by
 // itself (with PB_MEASURE_PASSWORD) and reports timings (tools/measure.sh).
 import 'dart:async';
@@ -133,6 +135,10 @@ class _PassBundleAppState extends State<PassBundleApp> {
   /// Making a vault that stays on this device: from the first screen, or
   /// the account menu's "New vault on this device".
   bool makingVault = false;
+
+  /// Restoring a backup of one: from the first screen, Settings, or the
+  /// lock screen of a vault that doesn't open.
+  bool restoring = false;
 
   /// Whether this device allows a vault that's only on it now, and why
   /// not (`Core.localVaultsAllowed`): read with the accounts.
@@ -342,6 +348,9 @@ class _PassBundleAppState extends State<PassBundleApp> {
   /// "Use PassBundle without an account".
   void newVault() => setState(() => makingVault = true);
 
+  /// "Restore a backup": its page, over whatever was shown.
+  void restore() => setState(() => restoring = true);
+
   /// Deletes the local vault shown, once the person says so (with its
   /// master password, or its name and "delete"); the next account or vault
   /// shows, or the first screen.
@@ -350,6 +359,7 @@ class _PassBundleAppState extends State<PassBundleApp> {
       context,
       id: Core.account,
       name: vaultName(state['name'] as String?),
+      open: state['state'] == 'unlocked',
     );
     if (deleted && mounted) refresh();
   }
@@ -458,6 +468,7 @@ class _PassBundleAppState extends State<PassBundleApp> {
       newVaultWords: allowed == null || allowed['allowed'] == true
           ? null
           : allowed['words'] as String?,
+      onRestore: localVaultsHere ? restore : null,
     );
     // Nothing here, and nothing ever signed in to here: the first screen,
     // which sends nothing until someone picks.
@@ -477,6 +488,15 @@ class _PassBundleAppState extends State<PassBundleApp> {
         },
         onCancel: () => setState(() => makingVault = false),
       );
+    } else if (restoring) {
+      // Leaving it, either way, lets the core let go of the backup.
+      home = RestoreScreen(
+        onRestored: (_) {
+          restoring = false;
+          refresh();
+        },
+        onCancel: () => setState(() => restoring = false),
+      );
     } else if (adding) {
       home = SignInScreen(
         adding: true,
@@ -491,6 +511,7 @@ class _PassBundleAppState extends State<PassBundleApp> {
         onSignIn: () => pickAccounts(creating: false),
         onCreate: () => pickAccounts(creating: true),
         onLocal: newVault,
+        onRestore: restore,
       );
     } else if (state['state'] == 'signedOut' || signingInAgain) {
       final fromFirst = firstScreen && !signingInAgain;
@@ -586,9 +607,11 @@ class _PassBundleAppState extends State<PassBundleApp> {
     // Each account's each state has its own: switching accounts closes
     // whatever was open over the one shown, as locking does.
     // Making a vault keeps its page while the vault it made shows behind
-    // it (the core shows a vault as it's made).
+    // it (the core shows a vault as it's made), and restoring one its own.
     screen = makingVault
         ? 'making'
+        : restoring
+        ? 'restoring'
         : '${adding ? 'adding' : Core.account} ${state['state']}';
     final shown = pages.putIfAbsent(screen, WindowPages.new);
     if (screen != startScreen) start = null;
