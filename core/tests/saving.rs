@@ -13,6 +13,15 @@ use passbundle_core::store::{Settings, Store};
 use passbundle_core::vault::ItemDraft;
 use zeroize::Zeroizing;
 
+/// Where nothing listens, nor can a stand-in here: port 1, which the OS
+/// never hands a listener that asks for any free port, as each stand-in
+/// does (their ports come from 32768 up on Linux and Android, and from
+/// 49152 up on the Mac and Windows), and where nothing listens on the
+/// computers the tests run on. A port taken from a listener that was then
+/// let go could be the next stand-in's, in another test running at the same
+/// time, which would take this test's requests as its own.
+const NOWHERE: &str = "http://127.0.0.1:1";
+
 /// What the stand-in answers a sync with.
 #[derive(Clone, Copy)]
 enum SyncAnswer {
@@ -181,10 +190,7 @@ fn a_new_item_the_server_took_is_saved_when_the_sync_after_it_fails() {
 #[test]
 fn a_save_that_never_reached_the_server_says_so_and_keeps_nothing() {
     // Nothing listening there: this device is offline, as far as it knows.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let sample = Sample::new(&url);
+    let sample = Sample::new(NOWHERE);
     let mut app = sample.unlocked();
     let before = app.vault().unwrap().items.len();
     let refused = app.save(None, &draft(), &[]).unwrap_err();

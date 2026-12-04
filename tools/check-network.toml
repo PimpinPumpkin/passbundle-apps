@@ -135,8 +135,8 @@ uses = ["tiny_http"]
 why = "Tests: a stand-in for the server, on this computer."
 
 ["core/tests/bulk.rs"]
-uses = ["std::net::TcpListener", "tiny_http"]
-why = "Tests: stand-ins for the server, and a port with nothing there, on this computer."
+uses = ["tiny_http"]
+why = "Tests: stand-ins for the server, on this computer."
 
 ["core/tests/card_policy.rs"]
 uses = ["tiny_http"]
@@ -155,12 +155,12 @@ uses = ["tiny_http"]
 why = "Tests: a stand-in for the server, on this computer."
 
 ["core/tests/recovery_at_unlock.rs"]
-uses = ["std::net::TcpListener", "tiny_http"]
-why = "Tests: a stand-in for the server, and a port with nothing there, on this computer."
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
 
 ["core/tests/saving.rs"]
-uses = ["std::net::TcpListener", "tiny_http"]
-why = "Tests: a stand-in for the server, and a port with nothing there, on this computer."
+uses = ["tiny_http"]
+why = "Tests: a stand-in for the server, on this computer."
 
 ["core/tests/sealed_session.rs"]
 uses = ["tiny_http"]
