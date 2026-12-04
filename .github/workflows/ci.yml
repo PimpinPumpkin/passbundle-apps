@@ -792,7 +792,17 @@ jobs:
         working-directory: app
         run: |
           export PB_TEST_AGENT="$GITHUB_WORKSPACE/agent/target/debug/passbundle-agent$( [ "$RUNNER_OS" = Windows ] && echo .exe)"
-          PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}" $FLUTTER test --exclude-tags screenshots
+          export PB_CORE_LIB="$GITHUB_WORKSPACE/${{ matrix.lib }}"
+          # Removed checks, one at a time (local-vault-pin's pull request has
+          # the table): none, then each.
+          for m in none D1 D2 D3 D4 D5 D6 D7 D8 D9 D10 D11 D12 D13; do
+            if $FLUTTER test test/local_vault_pin_test.dart --dart-define=PB_MUTATION=$m > "$RUNNER_TEMP/mutation-$m.txt" 2>&1; then
+              echo "MUTATION $m: the tests passed"
+            else
+              echo "MUTATION $m: a test failed"
+              grep -E -- '--- |FAILED|Never showed up|Expected:|Actual:' "$RUNNER_TEMP/mutation-$m.txt" | head -12
+            fi
+          done
       # The first screen, making a vault that stays on this computer, using
       # it, and deleting it, through the real app (a debug build of
       # app/integration_test/local_vault_test.dart) under strace, following

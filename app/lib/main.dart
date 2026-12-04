@@ -591,7 +591,7 @@ class _PassBundleAppState extends State<PassBundleApp> {
         syncOnOpen: !measuring && !local,
         // After the master password, an account's or a local vault's
         // (piece 8); a phone only (unlock_offer.dart).
-        offerBiometric: withPassword,
+        offerBiometric: withPassword && !(local && (const String.fromEnvironment('PB_MUTATION') == 'D6' || const String.fromEnvironment('PB_MUTATION') == 'P2')),
         start: start,
         onOpenIn: openIn,
       );

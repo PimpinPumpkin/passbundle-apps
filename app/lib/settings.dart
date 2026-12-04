@@ -466,8 +466,8 @@ class _SettingsListState extends State<SettingsList> {
       ],
       // Its own PIN and biometrics (piece 8), where this device has them; a
       // read-only vault too, since neither is in its file.
-      if (status != null && unlockOffered) unlock(),
-      if (pinOffered(pin)) pinRow(),
+      if (status != null && unlockOffered && !(const String.fromEnvironment('PB_MUTATION') == 'D12')) unlock(),
+      if (pinOffered(pin) && !(const String.fromEnvironment('PB_MUTATION') == 'D7')) pinRow(),
       ListTile(
         key: const ValueKey('settings-sheet'),
         leading: const Icon(Icons.description_outlined),

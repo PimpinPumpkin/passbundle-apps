@@ -706,7 +706,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   /// "Checking it's remembered" is due ([rememberedDue]), and shown while
   /// a PIN or biometrics is on, until "Not now".
   bool rememberedDue = false;
-  bool get checking => rememberedDue && (pinOn || method != null);
+  bool get checking => rememberedDue && (pinOn || method != null || const String.fromEnvironment('PB_MUTATION') == 'D11');
 
   /// The prompt asked for by itself is up.
   bool prompting = false;
@@ -715,7 +715,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   void initState() {
     super.initState();
     final remembered = Core().localRemembered(Core.account);
-    rememberedDue = remembered['due'] == true;
+    rememberedDue = remembered['due'] == true && !(const String.fromEnvironment('PB_MUTATION') == 'D2');
     Core.biometricStatus().then((status) {
       if (!mounted) return;
       final setUp = status['status'] == 'setUp';
@@ -734,7 +734,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
       final switching = !working && password.text.isEmpty && !rememberedDue;
       setState(() {
         pinOn = true;
-        if (switching) usingPin = true;
+        if (switching && !(const String.fromEnvironment('PB_MUTATION') == 'D1')) usingPin = true;
       });
       if (switching && (!isPhone || (biometricKnown && method == null))) {
         focusField();
@@ -789,7 +789,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
         method == null ||
         working ||
         prompting ||
-        checking) {
+        (checking && !(const String.fromEnvironment('PB_MUTATION') == 'D9'))) {
       return;
     }
     prompting = true;
@@ -800,7 +800,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   /// "Not now" to the check: it asks again in a day; the PIN and
   /// biometrics as on any other day.
   void notNow() {
-    Core().localRememberedNotNow(Core.account);
+    if (!(const String.fromEnvironment('PB_MUTATION') == 'D3')) Core().localRememberedNotNow(Core.account);
     setState(() {
       rememberedDue = false;
       error = null;
@@ -844,7 +844,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
     final answer = await whileBusy(() => Core.unlockWithPin(typed));
     if (!mounted) return;
     if (answer.ok) {
-      widget.onUnlocked(false);
+      widget.onUnlocked(const String.fromEnvironment('PB_MUTATION') == 'D5');
       return;
     }
     setState(() {
@@ -969,7 +969,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
                   : 'Use your PIN instead',
             ),
           ),
-        if (method != null) ...[
+        if (method != null && !(const String.fromEnvironment('PB_MUTATION') == 'D10')) ...[
           const SizedBox(height: 10),
           OutlinedButton.icon(
             key: const ValueKey('local-unlock-biometric'),
@@ -2009,7 +2009,7 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
       if (pinWas != null) 'a PIN',
       if (methodWas case final method?) method,
     ];
-    if (off.isEmpty) return null;
+    if (off.isEmpty || const String.fromEnvironment('PB_MUTATION') == 'D8') return null;
     final what = off.length == 1 ? off.single : '${off[0]} and with ${off[1]}';
     final it = off.length == 1 ? 'it' : 'they';
     return 'Unlocking with $what is off now, since $it opened the old master password.';
@@ -2077,7 +2077,7 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
           ),
         ),
         actions: [
-          if (pinWas != null && !pinAgain)
+          if (pinWas != null && !pinAgain && !(const String.fromEnvironment('PB_MUTATION') == 'D13'))
             TextButton(
               key: const ValueKey('new-password-pin-again'),
               onPressed: working ? null : setPinAgain,

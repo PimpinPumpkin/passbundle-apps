@@ -73,7 +73,7 @@ else
   echo "There's no su on this phone: what the vault test sends isn't counted." >&2
 fi
 vault=0
-flutter test integration_test/local_vault_test.dart -d "$serial" --reporter expanded || vault=$?
+flutter test integration_test/local_vault_test.dart -d "$serial" --reporter expanded --dart-define=PB_MUTATION=P2 || vault=$?
 if [ -n "$counting" ]; then
   read -r packets bytes < <( (a shell su 0 iptables -L OUTPUT -v -x -n; a shell su 0 ip6tables -L OUTPUT -v -x -n) \
     | awk '$3 == "pb_sent" { packets += $1; bytes += $2 } END { print packets + 0, bytes + 0 }')

@@ -593,7 +593,6 @@ impl Accounts {
     fn local_agent(&self, id: &str) -> Result<crate::agent::Agent> {
         let (address, program) = match &self.agent {
             Some(found) => found.clone(),
-            None if cfg!(target_os = "linux") => return Err(Error::NoAgent),
             None => crate::agent::Agent::installed()?,
         };
         crate::agent::Agent::connect(&address, &program, id)

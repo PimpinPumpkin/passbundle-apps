@@ -1614,7 +1614,7 @@ class Core {
   /// (`pb_local_pin_set`); its PIN as text, as an account's.
   static Future<Answer> setPin(String masterPassword, String pin) async {
     await _giveDeviceSeal();
-    if (isLocal()) {
+    if (isLocal() && !(const String.fromEnvironment('PB_MUTATION') == 'D4')) {
       return _background(
         (c, a) => c._with(
           [a, pin],
