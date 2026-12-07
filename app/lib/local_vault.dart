@@ -619,7 +619,8 @@ Future<String?> saveSheet() async {
       await File(path).writeAsBytes(bytes, flush: true);
       return await Core.handOnFile(path, name) ? 'Saved the sheet.' : null;
     }
-    final path = debugSheetPath ?? await Core.chooseSaveLocation(name);
+    final path =
+        debugSheetPath ?? await Core.chooseSaveLocation(name, sheet: true);
     if (path == null) return null;
     await File(path).writeAsBytes(bytes, flush: true);
     return 'Saved the sheet to ${path.split(RegExp(r'[/\\]')).last}.';
@@ -648,10 +649,15 @@ const rememberedWords =
 /// with the core's words. Where local vaults aren't allowed, the words for
 /// one that's here. Switch account with others here, and Delete this vault
 /// where an account's has Sign out. A vault whose file the core says isn't
-/// whole (`notWhole`, whatever password is typed) offers restoring a backup
-/// ([AccountsMenu.onRestore]), or where that isn't allowed, says why; its
-/// earlier copies need a call the core doesn't have yet
-/// (`Local::use_previous` isn't on the bridge).
+/// whole (`notWhole`, whatever password, PIN, or key is tried) offers
+/// restoring a backup ([AccountsMenu.onRestore]), and its newest earlier
+/// copy that's whole, by its date, where the core has one (`previous`,
+/// `previousAt`): "Open the copy from" its date puts it back
+/// ([Core.localUsePrevious]), and it then opens as usual. Where local
+/// vaults aren't allowed, restoring a backup isn't offered, and why is said;
+/// the earlier copy still is, since putting back an earlier save changes
+/// nothing in the vault (DESIGN.md in the meta repo, "The managed setting
+/// (piece 6)").
 class LocalUnlockScreen extends StatefulWidget {
   const LocalUnlockScreen({
     super.key,
@@ -710,6 +716,12 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
 
   /// The prompt asked for by itself is up.
   bool prompting = false;
+
+  /// Its newest earlier copy that's whole, when the core offers one for a
+  /// file that isn't (`previousAt`, milliseconds since 1970), and what
+  /// putting it back said.
+  num? earlierCopy;
+  String? putBack;
 
   @override
   void initState() {
@@ -830,6 +842,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
       working = false;
       error = answer.ok ? null : answer.error;
       toMasterPassword(answer);
+      if (!answer.ok) sawDamage(answer);
     });
     if (byItself || !answer.ok) focusField();
   }
@@ -852,6 +865,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
       error = answer.error;
       if (answer.body['pinOn'] == false) pinOn = usingPin = false;
       toMasterPassword(answer);
+      sawDamage(answer);
     });
     focusField();
   }
@@ -872,7 +886,45 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
     setState(() {
       working = false;
       error = answer.error;
-      damaged = answer.body['notWhole'] == true;
+      sawDamage(answer);
+    });
+  }
+
+  /// A file that isn't whole, whether the master password, a PIN, or a
+  /// biometric key was tried: restoring a backup, and its earlier copy
+  /// where the core has one.
+  void sawDamage(Answer answer) {
+    damaged = answer.body['notWhole'] == true;
+    earlierCopy = damaged && answer.body['previous'] == true
+        ? answer.body['previousAt'] as num?
+        : null;
+  }
+
+  /// "Open the copy from" its date: the core makes that copy the vault,
+  /// keeping the damaged file, and the vault then opens with its master
+  /// password as usual. Never an older one: only the newest whole copy,
+  /// which the core finds again as it does it.
+  Future<void> usePrevious() async {
+    setState(() {
+      working = true;
+      error = null;
+    });
+    final answer = await whileBusy(
+      () => Core.localUsePrevious(Core.account),
+    );
+    if (!mounted) return;
+    setState(() {
+      working = false;
+      if (!answer.ok) {
+        error = answer.error ?? 'PassBundle couldn\'t open the earlier copy.';
+        return;
+      }
+      damaged = false;
+      earlierCopy = null;
+      putBack =
+          'PassBundle put back the copy from ${onDay(answer.body['at'])}. '
+          'Changes made after it aren\'t in it. Type the master password to '
+          'open it.';
     });
   }
 
@@ -915,6 +967,10 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
       ),
     ),
   );
+
+  /// Its earlier copy is offered: the core has one. Read-only or not: it
+  /// puts back an earlier save, which isn't a change to the vault.
+  bool get offersCopy => earlierCopy != null;
 
   @override
   Widget build(BuildContext context) => Centered(
@@ -993,8 +1049,33 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
           style: TextStyle(color: context.colors.muted, fontSize: 13),
         ),
       ],
-      // A vault that doesn't open: restoring a backup where it's allowed,
-      // else why not (once: a read-only vault's words above say it).
+      // A vault that doesn't open: its earlier copy, where the core has
+      // one, and restoring a backup where it's allowed.
+      if (damaged && (offersCopy || (notAllowed == null && restore != null)))
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (offersCopy)
+                OutlinedButton(
+                  key: const ValueKey('local-earlier-copy'),
+                  onPressed: working ? null : usePrevious,
+                  child: Text('Open the copy from ${onDay(earlierCopy)}'),
+                ),
+              if (notAllowed == null && restore != null)
+                OutlinedButton(
+                  key: const ValueKey('local-restore'),
+                  onPressed: working ? null : restore,
+                  child: const Text('Restore a backup'),
+                ),
+            ],
+          ),
+        ),
+      // Restoring isn't allowed here: why (once: a read-only vault's words
+      // above say it).
       if (damaged && notAllowed != null && widget.readOnlyWords == null)
         Padding(
           padding: const EdgeInsets.only(top: 14),
@@ -1004,14 +1085,15 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
             textAlign: TextAlign.center,
             style: TextStyle(color: context.colors.muted, fontSize: 13),
           ),
-        )
-      else if (damaged && notAllowed == null && restore != null)
+        ),
+      if (putBack case final said?)
         Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: OutlinedButton(
-            key: const ValueKey('local-restore'),
-            onPressed: working ? null : restore,
-            child: const Text('Restore a backup'),
+          padding: const EdgeInsets.only(top: 14),
+          child: Text(
+            said,
+            key: const ValueKey('local-earlier-copy-note'),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: context.colors.muted, fontSize: 13),
           ),
         ),
       if (widget.menu case final menu? when menu.several)
@@ -1313,6 +1395,16 @@ String backupFileName(String? name, DateTime now) {
   return '${kept.isEmpty ? 'PassBundle' : kept} backup $date.pbvault';
 }
 
+/// A day the core gives (milliseconds since 1970) as the screens say one:
+/// "December 3, 2026".
+String onDay(Object? at) =>
+    madeOn(
+      at is num
+          ? DateTime.fromMillisecondsSinceEpoch(at.toInt()).toIso8601String()
+          : null,
+    ) ??
+    '';
+
 /// When a local vault was last backed up on this device, from
 /// `pb_local_backup_status`, as Settings and the delete dialog say it.
 String lastBackupWords(Map<String, dynamic> status) {
@@ -1350,7 +1442,8 @@ Future<String?> saveBackup(String id, String? name) async {
   final file = backupFileName(name, DateTime.now());
   try {
     if (isPhone) return await _handBackupOn(id, file);
-    final path = debugBackupPath ?? await Core.chooseSaveLocation(file);
+    final path =
+        debugBackupPath ?? await Core.chooseSaveLocation(file, backup: true);
     if (path == null) return null;
     final answer = await whileBusy(() => Core.localBackup(id, path));
     if (!answer.ok) {
@@ -1525,7 +1618,7 @@ class _RestoreScreenState extends State<RestoreScreen> {
       final pick = debugPickBackup;
       picked = pick != null
           ? await pick()
-          : await Core.pickFile(largestBackup, import: true);
+          : await Core.pickFile(largestBackup, restore: true);
     } on PlatformException catch (e) {
       if (mounted) {
         setState(() => error = e.message ?? 'Couldn\'t open the file picker.');

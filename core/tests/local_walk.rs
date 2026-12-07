@@ -442,7 +442,7 @@ fn every_call_on(on: &On, walked: &mut Walked) {
 
 /// The calls that aren't about a vault, and why: the walk doesn't make
 /// them.
-const NOT_ABOUT_A_VAULT: [(&str, &str); 59] = [
+const NOT_ABOUT_A_VAULT: [(&str, &str); 60] = [
     ("pb_sign_in", "signing in to an account"),
     ("pb_sign_up", "making an account"),
     ("pb_finish_sign_in", "signing in: two-step login"),
@@ -528,6 +528,10 @@ const NOT_ABOUT_A_VAULT: [(&str, &str); 59] = [
     (
         "pb_test_network",
         "a test hook: the recorder, for the app's tests",
+    ),
+    (
+        "pb_test_unconfirmed",
+        "a test hook: a local vault's next save taken as one the disk didn't confirm, for the app's tests",
     ),
 ];
 
@@ -1018,6 +1022,35 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             )),
         );
         walked.put("pb_local_restore_cancel", answer(pb_local_restore_cancel()));
+        // Its file damaged: opening says so, with its newest earlier copy
+        // and that copy's date; chosen, that copy is the vault, the damaged
+        // file kept beside it, and it opens with its master password. Asked
+        // again with the file whole, nothing changes.
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        let folder = dir.join("local").join(&id);
+        let mut damaged = std::fs::read(folder.join("vault")).unwrap();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        std::fs::write(folder.join("vault"), &damaged).unwrap();
+        walked.put(
+            "pb_local_open damaged",
+            answer(pb_local_open(vault.as_ptr(), password, len)),
+        );
+        let previous_one = std::fs::read(folder.join("previous-1")).unwrap();
+        walked.put(
+            "pb_local_use_previous",
+            answer(pb_local_use_previous(vault.as_ptr())),
+        );
+        assert_eq!(std::fs::read(folder.join("damaged-1")).unwrap(), damaged);
+        assert_eq!(std::fs::read(folder.join("vault")).unwrap(), previous_one);
+        walked.put(
+            "pb_local_use_previous whole",
+            answer(pb_local_use_previous(vault.as_ptr())),
+        );
+        assert_eq!(
+            answer(pb_local_open(vault.as_ptr(), password, len))["ok"],
+            true
+        );
         // Never signed out of: it's still here, open.
         walked.put("pb_sign_out", answer(pb_sign_out(vault.as_ptr())));
         assert_eq!(answer(pb_state(vault.as_ptr()))["state"], "unlocked");
@@ -1076,14 +1109,15 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             "pb_local_restore as its own",
             answer(pb_local_restore(none.as_ptr())),
         );
-        // Listed as a vault made here is, with no name, and shown (piece 7).
+        // Listed as a vault made here is, by its backup's name, and shown
+        // (piece 7).
         walked.put("pb_accounts after pb_local_restore", answer(pb_accounts()));
         // Deleted without its master password (piece 7): only with its
-        // name ("On this device": restoring lists no name) and "delete".
+        // name (the backup's, "Walk") and "delete".
         let own = c(walked.get("pb_local_restore as its own")["id"]
             .as_str()
             .unwrap());
-        let (name, word) = (c("On this device"), c("remove"));
+        let (name, word) = (c("Walk"), c("remove"));
         walked.put(
             "pb_local_delete_forgotten wrong",
             answer(pb_local_delete_forgotten(
@@ -1151,6 +1185,7 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         "pb_local_restore_cancel",
         "pb_local_restore_open never seen",
         "pb_local_restore as its own",
+        "pb_local_use_previous",
         "pb_local_check_password",
         "pb_local_suggest",
         "pb_local_delete_forgotten",
@@ -1315,9 +1350,26 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             restored["name"].clone(),
             restored["state"].clone()
         ),
-        (json!(true), Value::Null, json!("unlocked")),
+        (json!(true), json!("Walk"), json!("unlocked")),
         "{after}"
     );
+    // A vault whose file doesn't open: its newest earlier copy, with its
+    // date, then put back once chosen (checked on the disk above), and not
+    // again with the file whole.
+    let damaged = get("pb_local_open damaged");
+    assert_eq!(
+        (damaged["notWhole"].clone(), damaged["previous"].clone()),
+        (json!(true), json!(true)),
+        "{damaged}"
+    );
+    assert!(damaged["previousAt"].is_u64(), "{damaged}");
+    let chosen = get("pb_local_use_previous");
+    assert_eq!(chosen["at"], damaged["previousAt"], "{chosen}");
+    assert_eq!(chosen["keptAs"], "damaged-1", "{chosen}");
+    assert!(refused(
+        get("pb_local_use_previous whole"),
+        "This vault's file isn't damaged now, so PassBundle left it as it is. Open it with its master password."
+    ));
     assert_eq!(get("pb_state")["state"], "unlocked");
     assert_eq!(get("pb_state")["local"], true);
     assert_eq!(get("pb_preferences")["lockAfterMinutes"], 15);
@@ -1842,9 +1894,32 @@ fn with_local_vaults_off_every_change_is_refused_the_rest_works_and_nothing_is_s
             ))["ok"],
             true
         );
-        // Deleting it, while off.
+        // While off, a damaged file's earlier copy is still put back
+        // (piece 6), the damaged file kept, and it opens.
         let _off = Managed::give(json!({ "LocalVaults": "off" }));
         let (password, len) = bytes(COMPOSED);
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        let folder = dir.join("local").join(&id);
+        let mut damaged = std::fs::read(folder.join("vault")).unwrap();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        std::fs::remove_file(folder.join("vault")).unwrap();
+        std::fs::write(folder.join("vault"), &damaged).unwrap();
+        let previous_one = std::fs::read(folder.join("previous-1")).unwrap();
+        let put_back = answer(pb_local_use_previous(vault.as_ptr()));
+        assert_eq!(
+            (put_back["ok"].clone(), put_back["keptAs"].clone()),
+            (json!(true), json!("damaged-1")),
+            "{put_back}"
+        );
+        assert_eq!(std::fs::read(folder.join("vault")).unwrap(), previous_one);
+        assert_eq!(std::fs::read(folder.join("damaged-1")).unwrap(), damaged);
+        assert_eq!(
+            answer(pb_local_open(vault.as_ptr(), password, len))["ok"],
+            true
+        );
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        // Deleting it, while off.
         assert_eq!(
             answer(pb_local_delete(vault.as_ptr(), password, len))["ok"],
             true

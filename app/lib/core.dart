@@ -267,6 +267,9 @@ class Core {
   late final _localDelete = _lib.lookupFunction<_StrBytesNative, _StrBytes>(
     'pb_local_delete',
   );
+  late final _localUsePrevious = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_use_previous',
+  );
   late final _localDeleteForgotten = _lib.lookupFunction<_Str3, _Str3>(
     'pb_local_delete_forgotten',
   );
@@ -322,6 +325,9 @@ class Core {
   );
   late final _testNetwork = _lib.lookupFunction<_FlagNative, _Flag>(
     'pb_test_network',
+  );
+  late final _testUnconfirmed = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_test_unconfirmed',
   );
   late final _signIn = _lib.lookupFunction<_Str3, _Str3>('pb_sign_in');
   late final _checkServer = _lib.lookupFunction<_Str1, _Str1>(
@@ -819,6 +825,15 @@ class Core {
     ),
   );
 
+  /// A local vault whose file doesn't open ([localOpen] answered
+  /// `notWhole`, with `previous` and its date, `previousAt`): its newest
+  /// earlier copy that's whole made the vault, the damaged file kept beside
+  /// it. `{ok, at, keptAs}` (the copy's date, milliseconds since 1970); it
+  /// then opens with its master password as usual. Or the core's words.
+  static Future<Answer> localUsePrevious(String id) => _background(
+    (c, _) => c._with([id], (p) => c._answer(c._localUsePrevious(p[0]))),
+  );
+
   /// Deletes the local vault [id] with its master password, for good.
   static Future<Answer> localDelete(String id, String password) =>
       _background(
@@ -977,6 +992,12 @@ class Core {
   List<Map<String, dynamic>> testNetwork(bool on) =>
       (((_answer(_testNetwork(on)) as Map)['contacts'] as List?) ?? const [])
           .cast<Map<String, dynamic>>();
+
+  /// For tests (the core's test hooks): the local vault [id]'s next save is
+  /// taken as one the disk didn't confirm, as if its folder's flush failed.
+  @visibleForTesting
+  void testUnconfirmed(String id) =>
+      _with([id], (p) => _answer(_testUnconfirmed(p[0])));
 
   /// The account's "signedOut", "locked", or "unlocked", with "server" and
   /// "email"; for none, "signedOut" with the server and email last signed
@@ -1300,9 +1321,10 @@ class Core {
       );
 
   /// Asks the person for a file to attach (or, with [send], to send in a
-  /// file Send), with the device's own picker: `{path, name}`, `{tooLarge:
-  /// true}` for one larger than [limit] bytes, or null when they chose none.
-  /// A phone copies the file into the app's cache (docs/phones.md,
+  /// file Send; with [import], to import; with [restore], a local vault's
+  /// backup to restore), with the device's own picker: `{path, name}`,
+  /// `{tooLarge: true}` for one larger than [limit] bytes, or null when they
+  /// chose none. A phone copies the file into the app's cache (docs/phones.md,
   /// "Attachments"), for [forgetPicked] to delete once it's uploaded; a
   /// computer answers the file where it is, and its picker says which it's
   /// for.
@@ -1310,11 +1332,13 @@ class Core {
     int limit, {
     bool send = false,
     bool import = false,
+    bool restore = false,
   }) async {
     final picked = await platform.invokeMethod<Map>('pickFile', {
       'limit': limit,
       if (send) 'send': true,
       if (import) 'import': true,
+      if (restore) 'restore': true,
     });
     return picked == null ? null : Map<String, dynamic>.from(picked);
   }
@@ -2367,9 +2391,18 @@ class Core {
 
   /// Where to save a file on a computer, with its own save dialog (the
   /// Mac's NSSavePanel, Windows' common file dialog, GTK's on Linux),
-  /// suggesting [name]: its path, or null when the person gave up.
-  static Future<String?> chooseSaveLocation(String name) =>
-      platform.invokeMethod<String>('saveFile', {'name': name});
+  /// suggesting [name]: its path, or null when the person gave up. The
+  /// dialog says it's for an export, or with [backup], a local vault's
+  /// backup, or with [sheet], the sheet to fill in by hand.
+  static Future<String?> chooseSaveLocation(
+    String name, {
+    bool backup = false,
+    bool sheet = false,
+  }) => platform.invokeMethod<String>('saveFile', {
+    'name': name,
+    if (backup) 'backup': true,
+    if (sheet) 'sheet': true,
+  });
 
   /// On a phone, the app's own folder for a file it's about to hand on
   /// ([handOnFile]); anything left there from before is deleted first.

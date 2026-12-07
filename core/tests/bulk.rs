@@ -15,6 +15,15 @@ use passbundle_core::store::{Settings, Store};
 use passbundle_core::vault::ItemDraft;
 use serde_json::{json, Value};
 
+/// Where nothing listens, nor can a stand-in here: port 1, which the OS
+/// never hands a listener that asks for any free port, as each stand-in
+/// does (their ports come from 32768 up on Linux and Android, and from
+/// 49152 up on the Mac and Windows), and where nothing listens on the
+/// computers the tests run on. A port taken from a listener that was then
+/// let go could be the next stand-in's, in another test running at the same
+/// time, which would take this test's requests as its own.
+const NOWHERE: &str = "http://127.0.0.1:1";
+
 // The sample vault's items (the vectors' sync).
 const MAIL: &str = "3d4e5f60-7182-4930-abc1-d2e3f4051627"; // own, in a folder, a favorite
 const BACKUP: &str = "4e5f6071-8293-4a41-bcd2-e3f405162738"; // the organization's
@@ -707,10 +716,7 @@ fn a_trash_the_server_stops_partway_says_which_went_and_which_didnt() {
 #[test]
 fn offline_nothing_is_done_and_it_says_so() {
     // Nothing listening there: this device is offline, as far as it knows.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let sample = Sample::new(&url);
+    let sample = Sample::new(NOWHERE);
     let mut app = sample.unlocked();
     for action in [
         Bulk::Trash,
@@ -1049,10 +1055,8 @@ fn a_restore_or_a_delete_for_good_the_server_stops_partway_says_which_went() {
 
 #[test]
 fn offline_nothing_is_restored_archived_or_deleted_for_good() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    let sample = Sample::keeping(&url, vault_with(&[NOTE, CARD]));
+    // Nothing listening there: this device is offline, as far as it knows.
+    let sample = Sample::keeping(NOWHERE, vault_with(&[NOTE, CARD]));
     let mut app = sample.unlocked();
     for action in [Bulk::Restore, Bulk::DeleteForever] {
         let went = app.bulk(&ids(&[NOTE, CARD]), &action, None).unwrap();

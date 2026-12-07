@@ -29,6 +29,17 @@ use stand_in::{core_vectors, user_key, Sample, ORG};
 /// (the vault opens it as it opens the first).
 const ORG_2: &str = "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 
+/// Where nothing listens, nor can a stand-in here: port 1, which the OS
+/// never hands a listener that asks for any free port, as each stand-in
+/// does (their ports come from 32768 up on Linux and Android, and from
+/// 49152 up on the Mac and Windows), and where nothing listens on the
+/// computers the tests run on. A port taken from a listener that was then
+/// let go could be the next stand-in's, in another test running at the same
+/// time, which would take this test's requests as its own: an app here that
+/// unlocks and enrolls, sent to another test's stand-in, made that test see
+/// requests while its own app had only unlocked.
+const NOWHERE: &str = "http://127.0.0.1:1";
+
 fn vectors() -> Value {
     serde_json::from_str(include_str!("vectors/recovery-at-unlock-v1.json")).unwrap()
 }
@@ -512,28 +523,26 @@ fn a_refusal_waits_for_the_next_unlock_with_no_sync() {
 
 #[test]
 fn offline_it_waits_for_the_next_unlock() {
-    // Nothing listens here.
-    let url = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
-    let sample = Sample::new(&url, &[], due);
+    let sample = Sample::new(NOWHERE, &[], due);
     let mut app = sample.unlocked();
-    let tried = app.recovery_at_unlock(Some(&pin()));
-    assert!(
-        matches!(
-            tried.as_slice(),
-            [Tried {
-                outcome: Outcome::Failed(_),
-                ..
-            }]
-        ),
-        "{tried:?}"
-    );
+    let offline = |tried: &[Tried]| {
+        assert!(
+            matches!(
+                tried,
+                [Tried {
+                    outcome: Outcome::Failed(_),
+                    ..
+                }]
+            ),
+            "{tried:?}"
+        );
+    };
+    offline(&app.recovery_at_unlock(Some(&pin())));
     assert_eq!(app.recovery_at_unlock(Some(&pin())), vec![]);
+    // The next unlock tries again, and is offline again.
     app.lock();
     app.unlock(&sample.password).unwrap();
-    assert_eq!(app.recovery_at_unlock(Some(&pin())).len(), 1);
+    offline(&app.recovery_at_unlock(Some(&pin())));
 }
 
 #[test]

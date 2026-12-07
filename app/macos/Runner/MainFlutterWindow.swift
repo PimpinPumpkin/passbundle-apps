@@ -396,30 +396,41 @@ class MainFlutterWindow: NSWindow {
       }
       result(NSWorkspace.shared.open(url))
     // A file to attach to an item, to send in a file Send ("send": true;
-    // app/lib/attaching.dart), or to import ("import": true;
-    // app/lib/transfer.dart): its path and name, or nil if the person gave
-    // up. The core reads it where it is, so nothing is copied.
+    // app/lib/attaching.dart), to import ("import": true;
+    // app/lib/transfer.dart), or a local vault's backup to restore
+    // ("restore": true; app/lib/local_vault.dart): its path and name, or nil
+    // if the person gave up. The core reads it where it is, so nothing is
+    // copied.
     case "pickFile":
       let sending = arguments?["send"] as? Bool ?? false
       let importing = arguments?["import"] as? Bool ?? false
+      let restoring = arguments?["restore"] as? Bool ?? false
       let panel = NSOpenPanel()
       panel.canChooseFiles = true
       panel.canChooseDirectories = false
       panel.allowsMultipleSelection = false
       panel.message =
-        importing ? "Choose a file to import" : sending ? "Choose a file to send" : "Choose a file to attach"
-      panel.prompt = importing || sending ? "Choose" : "Attach"
+        restoring
+        ? "Choose a backup to restore"
+        : importing ? "Choose a file to import" : sending ? "Choose a file to send" : "Choose a file to attach"
+      panel.prompt = restoring || importing || sending ? "Choose" : "Attach"
       panel.beginSheetModal(for: self) { response in
         guard response == .OK, let url = panel.url else { return result(nil) }
         result(["path": url.path, "name": url.lastPathComponent])
       }
-    // Where to save an export (app/lib/transfer.dart), with the name it
-    // suggests: its path, or nil if the person gave up. The panel asks
-    // before replacing a file that's there. The core writes the file itself.
+    // Where to save an export (app/lib/transfer.dart), a local vault's
+    // backup ("backup": true), or the sheet to fill in by hand ("sheet":
+    // true; both app/lib/local_vault.dart), with the name it suggests: its
+    // path, or nil if the person gave up. The panel asks before replacing a
+    // file that's there. The core writes the file itself, or the app the
+    // sheet.
     case "saveFile":
+      let backingUp = arguments?["backup"] as? Bool ?? false
+      let sheet = arguments?["sheet"] as? Bool ?? false
       let panel = NSSavePanel()
       panel.nameFieldStringValue = arguments?["name"] as? String ?? "passbundle_export.json"
-      panel.message = "Choose where to save your export"
+      panel.message =
+        backingUp ? "Save a backup" : sheet ? "Save the sheet" : "Choose where to save your export"
       panel.prompt = "Save"
       panel.canCreateDirectories = true
       panel.isExtensionHidden = false

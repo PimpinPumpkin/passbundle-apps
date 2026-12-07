@@ -234,6 +234,25 @@ impl fmt::Debug for Opening {
     }
 }
 
+/// What choosing the newest previous copy did (`Local::use_newest_previous`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PutBack {
+    /// That copy is the vault now; a damaged `vault` was kept under the
+    /// name given (None: there was no `vault`).
+    Done {
+        previous: Previous,
+        damaged: Option<String>,
+    },
+    /// `vault` is whole: nothing changed.
+    Whole,
+    /// A newer PassBundle saved `vault` (its version isn't this one's),
+    /// which isn't damage: nothing changed.
+    NewerApp,
+    /// `vault` isn't there (None) or isn't whole, and no previous copy is
+    /// whole: nothing changed.
+    NoneWhole(Option<FileError>),
+}
+
 /// A whole `vault`, before its password.
 pub struct Whole {
     local: Local,
@@ -466,42 +485,36 @@ impl Local {
         let _lock = folder.lock(LOCK, self.wait)?.ok_or(KeepError::Busy)?;
         // 1.
         look_at_names(&folder, true)?;
-        let chosen = copy.name();
-        if folder.kind(chosen)? != Kind::File {
-            return Err(KeepError::Missing);
-        }
-        Checked::read(folder.read(chosen)?).map_err(KeepError::OnDisk)?;
-        folder.remove(PARTIAL)?;
-        folder.remove(KEEPING)?;
-        // 2 and 3.
-        let damaged = if folder.kind(VAULT)? == Kind::File {
-            Some(keep_damaged(&folder)?)
-        } else {
-            None
+        put_back(&folder, copy)
+    }
+
+    /// What opening offers for a `vault` that isn't whole, once the person
+    /// chooses it: the newest previous copy that's whole made the vault, as
+    /// `use_previous` makes one, the damaged `vault` kept. Under the lock,
+    /// `vault` is read again and the newest whole copy found again, so a
+    /// `vault` that's whole by then (another PassBundle restored a backup in
+    /// its place), or one a newer PassBundle saved, is never put aside for
+    /// an older copy, and a copy is never one older than the newest: either
+    /// way nothing changes.
+    pub fn use_newest_previous(&self, id: &FolderId) -> Result<PutBack, KeepError> {
+        let folder = self.vault_folder(id, true)?;
+        may_take_lock()?;
+        let _lock = folder.lock(LOCK, self.wait)?.ok_or(KeepError::Busy)?;
+        look_at_names(&folder, true)?;
+        let why = match folder.kind(VAULT)? {
+            Kind::Missing => None,
+            _ => match Checked::read(folder.read(VAULT)?) {
+                Ok(_) => return Ok(PutBack::Whole),
+                // Not damage: an older copy would hide what it saved.
+                Err(FileError::NewerApp) => return Ok(PutBack::NewerApp),
+                Err(why) => Some(why),
+            },
         };
-        // 4.
-        let made = second_name(&folder, chosen, PARTIAL).and_then(|()| {
-            let mut partial = folder.read(PARTIAL)?;
-            let mut source = Vec::new();
-            folder.read(chosen)?.read_to_end(&mut source)?;
-            if !is_just(&mut partial, &[&source])? {
-                return Err(KeepError::ReadBack);
-            }
-            Ok(())
-        });
-        if let Err(error) = made {
-            let _ = folder.remove(PARTIAL);
-            return Err(error);
-        }
-        // 5.
-        if let Err(error) = folder.rename(PARTIAL, VAULT) {
-            let _ = folder.remove(PARTIAL);
-            return Err(error.into());
-        }
-        folder
-            .flush(Some(VAULT))
-            .map_err(|_| KeepError::NotConfirmed)?;
-        Ok(damaged)
+        let Some(previous) = newest_whole(&folder) else {
+            return Ok(PutBack::NoneWhole(why));
+        };
+        let damaged = put_back(&folder, previous.copy)?;
+        Ok(PutBack::Done { previous, damaged })
     }
 
     /// One of a vault's choice files, as text: None if it isn't there, isn't
@@ -610,6 +623,49 @@ fn missing(error: io::Error) -> KeepError {
     } else {
         error.into()
     }
+}
+
+/// Steps 1 (the chosen copy read again) to 5 of "Choosing a previous
+/// copy", once the vault's lock is held and its names were looked at:
+/// `copy` made the vault, a `vault` that's there kept as `damaged-<n>`
+/// first, whose name is given back.
+fn put_back(folder: &Folder, copy: PreviousCopy) -> Result<Option<String>, KeepError> {
+    let chosen = copy.name();
+    if folder.kind(chosen)? != Kind::File {
+        return Err(KeepError::Missing);
+    }
+    Checked::read(folder.read(chosen)?).map_err(KeepError::OnDisk)?;
+    folder.remove(PARTIAL)?;
+    folder.remove(KEEPING)?;
+    // 2 and 3.
+    let damaged = if folder.kind(VAULT)? == Kind::File {
+        Some(keep_damaged(folder)?)
+    } else {
+        None
+    };
+    // 4.
+    let made = second_name(folder, chosen, PARTIAL).and_then(|()| {
+        let mut partial = folder.read(PARTIAL)?;
+        let mut source = Vec::new();
+        folder.read(chosen)?.read_to_end(&mut source)?;
+        if !is_just(&mut partial, &[&source])? {
+            return Err(KeepError::ReadBack);
+        }
+        Ok(())
+    });
+    if let Err(error) = made {
+        let _ = folder.remove(PARTIAL);
+        return Err(error);
+    }
+    // 5.
+    if let Err(error) = folder.rename(PARTIAL, VAULT) {
+        let _ = folder.remove(PARTIAL);
+        return Err(error.into());
+    }
+    folder
+        .flush(Some(VAULT))
+        .map_err(|_| KeepError::NotConfirmed)?;
+    Ok(damaged)
 }
 
 /// Steps 2 and 3 of choosing a previous copy: a damaged `vault` kept as

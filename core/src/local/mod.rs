@@ -59,7 +59,7 @@ mod tests;
 pub use backups::{BackupError, LastBackup};
 pub use body::{AttachmentId, Body};
 pub use folders::{
-    Choice, FolderId, Found, KeepError, Local, Opening, Previous, PreviousCopy, Whole,
+    Choice, FolderId, Found, KeepError, Local, Opening, Previous, PreviousCopy, PutBack, Whole,
 };
 pub use header::Header;
 pub use keys::Settings;
@@ -67,6 +67,8 @@ pub use password::{CantSet, MasterPassword, NewMasterPassword};
 pub use read::{Attachment, Checked, Opened};
 pub use remembered::Remembered;
 pub use restore::{Backup, RestoreError, NEVER_SEEN};
+#[cfg(feature = "test-hooks")]
+pub(crate) use saving::test_hooks;
 pub use saving::{Kept, Newer};
 pub(crate) use vault::may_change;
 pub use vault::{suggest, BackedUp, Here, LocalError, LocalVault, A_PIN, SERVER};

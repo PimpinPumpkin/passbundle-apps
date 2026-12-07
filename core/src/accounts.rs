@@ -838,7 +838,10 @@ impl Accounts {
     /// to try again. Either is refused first while this device doesn't allow
     /// local vaults (managed.rs). The vault restored is the one shown, and
     /// one restored as its own is listed in `local.json` as a vault made
-    /// here is, as "On this device" in the first color free (piece 7).
+    /// here is, in the first color free, by the name the backup has where
+    /// it's one an account may have here (`named`, as `set_local_label`
+    /// checks it), else as "On this device" (piece 7). A vault replaced
+    /// keeps its own name and color.
     pub fn restore(&mut self, replace: &str) -> std::result::Result<String, LocalError> {
         // Whether this device allows it comes first, before what's held or here.
         crate::local::may_change(!replace.is_empty())?;
@@ -857,13 +860,18 @@ impl Accounts {
             if self.list.len() + self.locals.len() >= MOST {
                 return Err(LocalError::TooMany);
             }
+            // The name the restore page showed, checked as a name given here
+            // is: one that's missing, too long, or holds a control
+            // character lists it with none ("On this device").
+            let name = backup.name().and_then(|name| named(name).ok().flatten());
             let vault = LocalVault::restore(&self.local, backup)?;
             let id = vault.id().as_str().to_owned();
-            // Listed as a vault made here is, with no name ("On this
-            // device") and the first color free. A local.json that can't be
-            // read is left as it is: the vault is restored all the same.
+            // Listed as a vault made here is, with that name and the first
+            // color free. A local.json that can't be read is left as it is:
+            // the vault is restored all the same.
             let tone = self.free_tone();
-            let _ = crate::local::listed::label(&self.dir, vault.id(), None, Some(&tone));
+            let _ =
+                crate::local::listed::label(&self.dir, vault.id(), name.as_deref(), Some(&tone));
             self.locals.push(vault);
             id
         } else {

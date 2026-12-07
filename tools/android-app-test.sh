@@ -13,7 +13,39 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 serial=${ANDROID_SERIAL:-$(adb get-serialno)}
-abi=$(adb -s "$serial" shell getprop ro.product.cpu.abi | tr -d '\r')
+a() { adb -s "$serial" "$@"; }
+abi=$(a shell getprop ro.product.cpu.abi | tr -d '\r')
+
+# The count of what apps send off the phone (below): the chain pb_sent, and
+# the rule in OUTPUT that sends each app's packets to it. Taken out before
+# it's made, since a run that was stopped may have left it there (and
+# `iptables -N` refuses a chain that's there), and however the script ends.
+uncount() {
+  for tables in iptables ip6tables; do
+    # The rule, as many times as stopped runs left it (`-D` takes one).
+    for _ in 1 2 3 4 5; do
+      a shell su 0 "$tables" -D OUTPUT -m owner --uid-owner 10000-99999 '!' -o lo -j pb_sent > /dev/null 2>&1 || break
+    done
+    a shell su 0 "$tables" -F pb_sent > /dev/null 2>&1 || true
+    a shell su 0 "$tables" -X pb_sent > /dev/null 2>&1 || true
+  done
+}
+
+# Whatever ends the script, a failure or a signal included: the count taken
+# out of the phone, and Android's log no longer read.
+counting=
+logcat=
+finish() {
+  if [ -n "$counting" ]; then
+    uncount || true
+  fi
+  if [ -n "$logcat" ]; then
+    kill "$logcat" 2> /dev/null || true
+  fi
+}
+trap finish EXIT
+trap 'exit 1' INT TERM HUP
+
 tools/android-core.sh build "$abi"
 
 tools/phone-test-fixtures.sh
@@ -39,7 +71,6 @@ if [ -n "${PB_TEST_LOGCAT:-}" ]; then
   adb -s "$serial" logcat -c || true
   adb -s "$serial" logcat -v time > "$PB_TEST_LOGCAT" 2>&1 &
   logcat=$!
-  trap 'kill "$logcat" 2> /dev/null || true' EXIT
 fi
 
 cd app
@@ -59,16 +90,15 @@ flutter test integration_test/phone_test.dart -d "$serial" --reporter expanded $
 # which restarts adb under flutter test (on Android 10's emulator, flutter
 # test then never reached the app). Where there's no su, it says so, and the
 # test still runs.
-a() { adb -s "$serial" "$@"; }
-counting=
 if a shell su 0 id 2> /dev/null | grep -q "uid=0"; then
+  counting=1
+  uncount
   for tables in iptables ip6tables; do
     a shell su 0 "$tables" -N pb_sent
     a shell su 0 "$tables" -I OUTPUT -m owner --uid-owner 10000-99999 '!' -o lo -j pb_sent
     # Where the kernel can log them, each one, for what went where.
     a shell su 0 "$tables" -A pb_sent -j LOG --log-prefix pb-sent: > /dev/null 2>&1 || true
   done
-  counting=1
 else
   echo "There's no su on this phone: what the vault test sends isn't counted." >&2
 fi
@@ -84,11 +114,8 @@ if [ -n "$counting" ]; then
     (a shell su 0 dmesg 2> /dev/null | grep "pb-sent:" | tail -20 >&2) || true
     vault=1
   fi
-  for tables in iptables ip6tables; do
-    a shell su 0 "$tables" -D OUTPUT -m owner --uid-owner 10000-99999 '!' -o lo -j pb_sent || true
-    a shell su 0 "$tables" -F pb_sent || true
-    a shell su 0 "$tables" -X pb_sent || true
-  done
+  uncount
+  counting=
 fi
 # Then beside accounts in the account menu, five in all. Its sample accounts
 # sync as they open, so it isn't counted.

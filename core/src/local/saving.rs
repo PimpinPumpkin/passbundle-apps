@@ -16,6 +16,45 @@ use super::read::read_header;
 use super::{Body, Checked, FileError, NewMasterPassword, Opened, Saved, Unlocked, MAC};
 use crate::crypto::SymmetricKey;
 
+/// Test builds only (the test-hooks feature, never a release): a save the
+/// disk is taken not to confirm, for the app's tests of what the screens say
+/// then (`pb_test_unconfirmed`). The folder's flush after the rename (step
+/// 13) is still made; only its answer is taken as a failure, once, for the
+/// vault's next save, as `NotConfirmed` is when the disk doesn't confirm.
+#[cfg(feature = "test-hooks")]
+pub(crate) mod test_hooks {
+    use std::io;
+    use std::sync::Mutex;
+
+    use super::FolderId;
+
+    /// The vaults whose next save isn't confirmed, by their folder's id.
+    static UNCONFIRMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// The next save of the local vault `id` here isn't confirmed.
+    pub(crate) fn unconfirm_next(id: &str) {
+        UNCONFIRMED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(id.to_owned());
+    }
+
+    /// Step 13's flush, as this save of `id` takes it: a failure, once,
+    /// after `unconfirm_next`.
+    pub(super) fn confirmed(id: &FolderId) -> io::Result<()> {
+        let mut ids = UNCONFIRMED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match ids.iter().position(|given| given == id.as_str()) {
+            Some(at) => {
+                ids.remove(at);
+                Err(io::Error::other("not confirmed, by a test hook"))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
 /// A vault that's open, kept on this device in `local/<id>/`: its keys, and
 /// the MAC of the file this process last opened or saved, which each save
 /// compares with what's on the disk.
@@ -162,6 +201,8 @@ impl Kept {
         // 13. Whether or not the disk confirms it, `vault` is the new file
         // now, so the next save compares with it and counts on from it.
         let flushed = folder.flush(Some(VAULT));
+        #[cfg(feature = "test-hooks")]
+        let flushed = flushed.and_then(|()| test_hooks::confirmed(&self.id));
         self.unconfirmed = flushed
             .is_err()
             .then(|| (self.mac, self.vault.user_key().clone()));

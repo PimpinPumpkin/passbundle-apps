@@ -110,7 +110,7 @@ fn a_backup_restored_on_an_empty_device_is_a_vault_of_its_own_and_nothing_else_c
     );
     // Nothing outside its own folder changed (`local/` is new, to hold it)
     // but `local.json`, which lists it as a vault made here is listed (piece
-    // 7): as "On this device", with no name, in the first color free, and
+    // 7): by the name the restore showed, in the first color free, and
     // shown. It isn't a backup.
     let after = snapshot(sandbox.root());
     let folder = Path::new("app").join("local");
@@ -120,13 +120,13 @@ fn a_backup_restored_on_an_empty_device_is_a_vault_of_its_own_and_nothing_else_c
         serde_json::from_slice(&fs::read(sandbox.app().join("local.json")).unwrap()).unwrap();
     assert_eq!(
         listed,
-        serde_json::json!({"vaults": [{"id": id, "tone": "sapphire"}], "shown": id}),
+        serde_json::json!({"vaults": [{"id": id, "name": "Mine", "tone": "sapphire"}], "shown": id}),
     );
     assert_eq!(device.shown(), Some(id.as_str()));
     let summary = &device.local_summaries()[0];
     assert_eq!(
         (summary.name.as_deref(), summary.tone.as_str()),
-        (None, "sapphire")
+        (Some("Mine"), "sapphire")
     );
     assert_eq!(device.local(&id).unwrap().last_backup(), None);
     // Opened again with its own password: only its folder is touched.
@@ -147,6 +147,73 @@ fn a_backup_restored_on_an_empty_device_is_a_vault_of_its_own_and_nothing_else_c
         .unlock(&typed("composed"))
         .unwrap();
     assert_eq!(names(&mut device, &id), ["Bank", "Mail"]);
+}
+
+/// A vault restored as its own is listed by the name its backup has, the
+/// one the restore showed, through the check a name given here gets
+/// (`set_local_label`'s): trimmed, and none ("On this device") where the
+/// backup has none, or one longer than 40 characters or with a control
+/// character in it, which no name here may have. Replacing a vault keeps
+/// that vault's own name and color, whatever the backup's.
+#[test]
+fn a_vault_restored_as_its_own_is_listed_by_its_backups_name_where_a_name_here_may_be_that() {
+    let long = "x".repeat(41);
+    let forty = "y".repeat(40);
+    for (made_as, listed_as) in [
+        ("Trip", Some("Trip")),
+        ("  Trip  ", Some("Trip")),
+        (forty.as_str(), Some(forty.as_str())),
+        ("", None),
+        (long.as_str(), None),
+        ("Home\tWork", None),
+        ("Home\nWork", None),
+    ] {
+        let from = Sandbox::new();
+        let mut first = device(&from);
+        let made = first.make_local(&typed("composed"), made_as).unwrap();
+        let backup = from.outside().join("Backup.pbvault");
+        first.local(&made).unwrap().back_up(&backup, false).unwrap();
+        let sandbox = Sandbox::new();
+        let mut device = device(&sandbox);
+        let shown = device.restore_open(&backup, &typed("composed")).unwrap();
+        // The name the restore page shows, as the backup has it.
+        assert_eq!(
+            shown.name.as_deref().unwrap_or_default(),
+            made_as.trim(),
+            "{made_as:?}"
+        );
+        let id = device.restore("").unwrap();
+        assert_eq!(device.local_name(&id).as_deref(), listed_as, "{made_as:?}");
+        let listed: serde_json::Value =
+            serde_json::from_slice(&fs::read(sandbox.app().join("local.json")).unwrap()).unwrap();
+        assert_eq!(
+            listed["vaults"][0]["name"].as_str(),
+            listed_as,
+            "{made_as:?}"
+        );
+    }
+    // Restored, renamed and given another color here, then the same backup
+    // in its place: it keeps the name and color it has here.
+    let (_from, _first, _, backup) = backed_up(&["Mail"]);
+    let sandbox = Sandbox::new();
+    let mut device = device(&sandbox);
+    device.restore_open(&backup, &typed("composed")).unwrap();
+    let id = device.restore("").unwrap();
+    assert_eq!(device.local_name(&id).as_deref(), Some("Mine"));
+    device
+        .set_local_label(&id, Some("Ours"), Some("ruby"))
+        .unwrap();
+    device.restore_open(&backup, &typed("composed")).unwrap();
+    assert_eq!(device.restore(&id).unwrap(), id);
+    let summary = device
+        .local_summaries()
+        .into_iter()
+        .find(|v| v.id == id)
+        .unwrap();
+    assert_eq!(
+        (summary.name.as_deref(), summary.tone.as_str()),
+        (Some("Ours"), "ruby")
+    );
 }
 
 #[test]
