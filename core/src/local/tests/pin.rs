@@ -534,6 +534,13 @@ fn setting_one_needs_its_master_password_a_device_that_seals_and_4_to_128_charac
     let cant = MemorySecretStore::without_device_seal();
     assert_eq!(vault.pin_status(&cant), PinStatus::Unsupported);
     assert!(vault.set_pin(&cant, &typed("composed"), PIN).is_err());
+    // Said first, before the master password is checked or anything derived.
+    assert_eq!(
+        vault.set_pin(&cant, b"not the master password", PIN),
+        Err(LocalError::Core(Error::Refused(
+            "this device can't keep a PIN safely"
+        )))
+    );
     assert_eq!(
         vault.unlock_with_pin(&cant, PIN),
         Ok(()),

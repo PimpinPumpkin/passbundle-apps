@@ -669,6 +669,25 @@ impl Drop for Managed {
     }
 }
 
+/// A vault's file with the save count in its header changed and its
+/// checksum put right: it reads as whole, and no key takes it.
+fn changed_save_count(file: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let length = u32::from_be_bytes(file[12..16].try_into().unwrap()) as usize;
+    let header = std::str::from_utf8(&file[16..16 + length]).unwrap();
+    let at = header.find("\"saved\":").unwrap() + 8;
+    let end = at + header[at..].find(',').unwrap();
+    let saved: u64 = header[at..end].parse().unwrap();
+    let header = format!("{}{}{}", &header[..at], saved + 1, &header[end..]);
+    let mut out = file[..12].to_vec();
+    out.extend_from_slice(&u32::try_from(header.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(header.as_bytes());
+    let checksum = Sha256::digest(&out);
+    out.extend_from_slice(&checksum);
+    out.extend_from_slice(&file[16 + length + 32..]);
+    out
+}
+
 /// The memory store the next `pb_open` makes stands in for a device that
 /// can seal (piece 8), until this is dropped.
 struct DeviceSeal;
@@ -849,6 +868,16 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
             answer(pb_pin_status(vault.as_ptr())),
         );
         assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        // A file someone changed: the right PIN isn't taken, the screens are
+        // told to ask for the master password, and the PIN stays.
+        let file = dir.join("local").join(&id).join("vault");
+        let kept = std::fs::read(&file).unwrap();
+        std::fs::write(&file, changed_save_count(&kept)).unwrap();
+        walked.put(
+            "pb_pin_unlock a changed file",
+            answer(pb_pin_unlock(vault.as_ptr(), pin.as_ptr())),
+        );
+        std::fs::write(&file, &kept).unwrap();
         let wrong = c("1111");
         walked.put(
             "pb_pin_unlock wrong",
@@ -1158,6 +1187,21 @@ fn every_call_on_a_local_vault_sends_nothing_and_each_refusal_says_so() {
         )
     );
     assert_eq!(get("pb_pin_status opened with it")["openedWithPin"], true);
+    let changed = get("pb_pin_unlock a changed file");
+    assert_eq!(
+        (
+            changed["ok"].clone(),
+            changed["useMasterPassword"].clone(),
+            changed["pinOn"].clone(),
+            changed["error"].clone()
+        ),
+        (
+            json!(false),
+            json!(true),
+            json!(true),
+            json!("Unlocking with a PIN doesn't open this vault as it is now. Use your master password.")
+        )
+    );
     assert_eq!(get("pb_pin_remove after")["status"], "off");
     assert_eq!(get("pb_local_remembered")["due"], false);
     // Biometrics: no agent here, as on Linux and a Mac without one; never
