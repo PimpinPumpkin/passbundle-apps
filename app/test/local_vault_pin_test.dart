@@ -446,7 +446,8 @@ void main() {
       await tester.tap(find.text('Settings'));
       await tester.pumpAndSettle();
       await pumpUntil(tester, find.text('Unlock with fingerprint'));
-      expect(find.text('Unlock with a PIN'), findsOneWidget);
+      // The PIN's row comes on its own, after the core answers.
+      await pumpUntil(tester, find.text('Unlock with a PIN'));
       expect(recorded(), isEmpty);
     },
   );
