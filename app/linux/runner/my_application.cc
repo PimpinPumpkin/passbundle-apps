@@ -488,12 +488,14 @@ static void platform_call_cb(FlMethodChannel* channel, FlMethodCall* call,
   if (g_strcmp0(fl_method_call_get_name(call), "pickFile") == 0) {
     const gboolean sending = flag(call, "send");
     const gboolean importing = flag(call, "import");
+    const gboolean restoring = flag(call, "restore");
     GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
-        importing  ? "Choose a file to import"
-        : sending ? "Choose a file to send"
-                  : "Attach a file",
+        restoring   ? "Choose a backup to restore"
+        : importing ? "Choose a file to import"
+        : sending   ? "Choose a file to send"
+                    : "Attach a file",
         self->window, GTK_FILE_CHOOSER_ACTION_OPEN,
-        importing || sending ? "Choose" : "Attach", "Cancel");
+        restoring || importing || sending ? "Choose" : "Attach", "Cancel");
     gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
     gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(dialog), TRUE);
     g_signal_connect(dialog, "response", G_CALLBACK(picked_cb),
@@ -501,13 +503,16 @@ static void platform_call_cb(FlMethodChannel* channel, FlMethodCall* call,
     gtk_native_dialog_show(GTK_NATIVE_DIALOG(dialog));
     return;
   }
-  // Where to save an export, suggesting its name; the chooser asks before
-  // replacing a file that's there.
+  // Where to save an export, a local vault's backup ("backup"), or the
+  // sheet to fill in by hand ("sheet"), suggesting its name; the chooser
+  // asks before replacing a file that's there.
   if (g_strcmp0(fl_method_call_get_name(call), "saveFile") == 0) {
     FlValue* name = argument(call, "name");
     GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
-        "Save your export", self->window, GTK_FILE_CHOOSER_ACTION_SAVE, "Save",
-        "Cancel");
+        flag(call, "backup")  ? "Save a backup"
+        : flag(call, "sheet") ? "Save the sheet"
+                              : "Save your export",
+        self->window, GTK_FILE_CHOOSER_ACTION_SAVE, "Save", "Cancel");
     gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
     gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(dialog), TRUE);
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog),

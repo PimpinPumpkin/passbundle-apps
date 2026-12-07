@@ -292,8 +292,9 @@ fn with_vault_waiting(id: &str, call: impl FnOnce(Target) -> Value + Send) -> *m
 /// master password elsewhere (`locked`), an item or folder another window
 /// changed (`changed`), a save the disk didn't confirm (`notConfirmed`), a
 /// file that isn't whole (`notWhole`, with `previous` when an earlier copy
-/// can be opened instead), and local vaults not allowed here (`off`, why
-/// not, as `pb_local_allowed` says it).
+/// can be opened instead, and `previousAt`, that copy's date in
+/// milliseconds since 1970, for `pb_local_use_previous`), and local vaults
+/// not allowed here (`off`, why not, as `pb_local_allowed` says it).
 fn local_failed(error: LocalError) -> Value {
     let mut answer = json!({ "ok": false, "error": error.to_string(), "local": true });
     match error {
@@ -315,6 +316,7 @@ fn local_failed(error: LocalError) -> Value {
         LocalError::NotWhole { previous, .. } => {
             answer["notWhole"] = json!(true);
             answer["previous"] = json!(previous.is_some());
+            answer["previousAt"] = json!(previous.map(|copy| millis(copy.date)));
         }
         LocalError::Restore(RestoreError::WrongPassword {
             unknown_character,
@@ -6086,6 +6088,20 @@ pub extern "C" fn pb_test_network(on: bool) -> *mut c_char {
     out(json!({ "ok": true, "contacts": contacts }))
 }
 
+/// The next save of the local vault `id` isn't confirmed by the disk, as if
+/// its folder's flush after the rename failed (the flush is still made),
+/// for the app's tests of what the screens say then (the test-hooks
+/// feature, never a release). `{ok}`.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[cfg(feature = "test-hooks")]
+#[no_mangle]
+pub unsafe extern "C" fn pb_test_unconfirmed(id: *const c_char) -> *mut c_char {
+    crate::local::test_hooks::unconfirm_next(&text(id));
+    out(json!({ "ok": true }))
+}
+
 // A local vault's life (DESIGN.md in the meta repo, "A local vault in the
 // core (piece 4)", "The bridge"): its master password crosses as bytes and a
 // length, never as text, so it's never cut at a zero byte or changed where
@@ -6188,6 +6204,34 @@ pub unsafe extern "C" fn pb_local_open(
     let password = password_bytes(password, len);
     with_accounts_waiting(|accounts| match accounts.local(&id) {
         Some(vault) => local_done(vault.unlock(&password)),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// A local vault whose file doesn't open (`pb_local_open` answers
+/// `notWhole`, with `previous` and `previousAt`): its newest earlier copy
+/// that's whole made the vault, once the person chooses it, with the
+/// damaged file kept beside it as `damaged-<n>` (DESIGN.md in the meta repo,
+/// "Saving without losing it", "Choosing a previous copy"). Only the newest
+/// whole one, found again as it's done, and never while the vault's file is
+/// whole. `{ok, at, keptAs}`: the copy's date (milliseconds since 1970) and
+/// the name the damaged file was kept under (null when there was no file);
+/// the vault then opens with that copy's master password (`pb_local_open`).
+/// It works where this device doesn't allow local vaults too: it puts back
+/// an earlier save, as opening one would.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_use_previous(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts_waiting(|accounts| match accounts.local(&id) {
+        Some(vault) => match vault.use_previous() {
+            Ok((copy, kept_as)) => {
+                json!({ "ok": true, "at": millis(copy.date), "keptAs": kept_as })
+            }
+            Err(e) => local_failed(e),
+        },
         None => local_failed(LocalError::Missing),
     })
 }
@@ -6488,9 +6532,10 @@ pub unsafe extern "C" fn pb_local_restore_open(
 /// copy of it, or five accounts and vaults are here); otherwise in place of
 /// the vault here with that id, a copy of it, which is kept as a previous
 /// copy ("Replace"). `{ok, id}`, and it's open and the one shown, and one
-/// restored as its own is listed in `local.json` as "On this device" in the
-/// first color free (piece 7); or the words, and the backup is still held
-/// to try again.
+/// restored as its own is listed in `local.json` in the first color free,
+/// by the name `pb_local_restore_open` answered where a name given here may
+/// be that (else as "On this device"; piece 7); or the words, and the
+/// backup is still held to try again.
 ///
 /// # Safety
 /// `id` is null or a NUL-terminated UTF-8 string, for the call.

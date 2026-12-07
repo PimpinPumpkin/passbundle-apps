@@ -55,7 +55,8 @@ use zeroize::Zeroizing;
 use super::edit::{folder_of, Change, List, Refused, Step};
 use super::{
     items, json, BackupError, Body, CantSet, Choice, FileError, FolderId, KeepError, Kept, Local,
-    MasterPassword, NewMasterPassword, Opening, Previous, PreviousCopy, RestoreError, Unlocked,
+    MasterPassword, NewMasterPassword, Opening, Previous, PreviousCopy, PutBack, RestoreError,
+    Unlocked,
 };
 use crate::autolock::{AutoLock, Preferences};
 use crate::crypto::SymmetricKey;
@@ -140,7 +141,7 @@ pub enum LocalError {
     /// A new master password that can't be set, and the first reason.
     CantSet(CantSet),
     /// Its `vault` isn't there (`why` is None) or isn't whole: the newest
-    /// whole previous copy, if any, is a choice (`Local::use_previous`).
+    /// whole previous copy, if any, is a choice (`LocalVault::use_previous`).
     NotWhole {
         why: Option<FileError>,
         previous: Option<Previous>,
@@ -227,6 +228,9 @@ pub enum LocalError {
     /// Deleting a vault without its master password needs its name and the
     /// word "delete" typed, and they weren't.
     DeleteNotConfirmed,
+    /// An earlier copy was asked for, but its `vault` is whole now: nothing
+    /// changed.
+    NotDamaged,
 }
 
 /// Whether this device allows vaults that are only on it to be made,
@@ -420,10 +424,45 @@ impl LocalVault {
         Ok(())
     }
 
-    /// Its `vault`, whole, up to its password.
+    /// Its newest previous copy that's whole made the vault, for a `vault`
+    /// that isn't whole (DESIGN.md in the meta repo, "Saving without losing
+    /// it", "Choosing a previous copy"), once the person chooses it: the
+    /// damaged file is kept as `damaged-<n>`, and the vault then opens with
+    /// that copy's master password as usual. Only the newest whole one, as
+    /// opening offered it, found again under the vault's lock, and never
+    /// while `vault` is whole. It puts back an earlier save of the same
+    /// vault so that it opens, and changes nothing in it, so it works where
+    /// this device doesn't allow local vaults too (DESIGN.md in the meta
+    /// repo, "The managed setting (piece 6)": a damaged vault is never left
+    /// with only deleting it). Gives the copy (its date) and the name the
+    /// damaged file was kept under.
+    pub fn use_previous(&mut self) -> Result<(Previous, Option<String>), LocalError> {
+        match self.local.use_newest_previous(&self.id)? {
+            PutBack::Done { previous, damaged } => Ok((previous, damaged)),
+            PutBack::Whole => Err(LocalError::NotDamaged),
+            PutBack::NewerApp => Err(LocalError::NotWhole {
+                why: Some(FileError::NewerApp),
+                previous: None,
+            }),
+            PutBack::NoneWhole(why) => Err(LocalError::NotWhole {
+                why,
+                previous: None,
+            }),
+        }
+    }
+
+    /// Its `vault`, whole, up to its password. One a newer PassBundle
+    /// saved isn't damage, so no earlier copy is offered in its place.
     fn whole(&self) -> Result<Box<super::Whole>, LocalError> {
         match self.local.open(&self.id)? {
             Opening::Whole(whole) => Ok(whole),
+            Opening::NotWhole {
+                why: Some(FileError::NewerApp),
+                ..
+            } => Err(LocalError::NotWhole {
+                why: Some(FileError::NewerApp),
+                previous: None,
+            }),
             Opening::NotWhole { why, previous } => Err(LocalError::NotWhole { why, previous }),
         }
     }
@@ -921,6 +960,7 @@ impl fmt::Display for LocalError {
             LocalError::CantSet(CantSet::TooShort) => write!(f, "Use at least 12 characters."),
             LocalError::CantSet(CantSet::NotStrong) => write!(f, "This password is too easy to guess. Make it longer, or use Suggest one."),
             LocalError::CantSet(CantSet::NoMemory) | LocalError::File(FileError::NoMemory) => write!(f, "This device doesn't have enough free memory right now. Close other apps, then try again."),
+            LocalError::NotWhole { why: Some(FileError::NewerApp), .. } => write!(f, "A newer version of PassBundle saved this vault. Update PassBundle, then open it."),
             LocalError::NotWhole { previous: Some(_), .. } => write!(f, "This vault's file is damaged or missing. PassBundle can open its newest earlier copy instead."),
             LocalError::NotWhole { previous: None, .. } => write!(f, "This vault's file is damaged or missing, and there's no earlier copy of it here. Restore a backup of it."),
             LocalError::Changed { folder: false, .. } => write!(f, "This item was changed in another PassBundle window, so this wasn't saved. It shows what's saved now. Make your change again."),
@@ -977,6 +1017,7 @@ impl fmt::Display for LocalError {
             LocalError::Name => write!(f, "A vault's name is at most 40 characters, with no tabs or line breaks."),
             LocalError::ListNotRead => write!(f, "PassBundle can't read its list of the vaults on this device, so it left the list as it is and didn't keep this."),
             LocalError::DeleteNotConfirmed => write!(f, "Type the vault's name and the word delete, as shown, to delete it."),
+            LocalError::NotDamaged => write!(f, "This vault's file isn't damaged now, so PassBundle left it as it is. Open it with its master password."),
             LocalError::Off { why: LocalVaults::NotRead, .. } => write!(f, "PassBundle hasn't read this device's settings yet, so it can't make or change a vault that's only on this device. Close PassBundle and open it again."),
             LocalError::Off { why, existing } => {
                 match why {

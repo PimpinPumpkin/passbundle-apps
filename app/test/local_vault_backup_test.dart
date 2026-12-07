@@ -10,14 +10,22 @@
 // refusal under another master password (D45), a sixth, and leaving at each
 // step letting it go; restoring offered or not by the managed setting; a new
 // master password; All accounts with an account and a local vault; a new
-// item asking where; and a vault that doesn't open offering a restore. Every
-// password crosses as bytes, typed composed in one place and decomposed in
-// the other, and the network recorder records nothing.
+// item asking where; and a vault that doesn't open offering a restore. Then
+// what followed piece 7: a vault restored as its own listed by its backup's
+// name; a vault that doesn't open offering its newest earlier copy by its
+// date, none where no copy is whole, and still offered where local vaults
+// aren't allowed; the reminder's words for a vault changed since an old
+// backup; a backup whose time couldn't be noted; a new master password the
+// disk didn't confirm (the core's test hook); and a computer's dialogs told
+// they're for a backup or the sheet. Every password crosses as bytes, typed
+// composed in one place and decomposed in the other, and the network
+// recorder records nothing.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:passbundle/accounts.dart';
@@ -29,7 +37,14 @@ import 'package:passbundle/transfer.dart' show vaultChanged;
 import 'package:passbundle/vault.dart';
 
 import 'local_vault_test.dart'
-    show composed, decomposed, wide, recordNetwork, recorded, dismissMessages;
+    show
+        composed,
+        decomposed,
+        wide,
+        recordNetwork,
+        recorded,
+        dismissMessages,
+        waitFor;
 import 'support.dart';
 
 /// The words the core says, as the screens show them.
@@ -50,6 +65,54 @@ const handedOnWords =
 const keptNothing =
     'The backup wasn\'t saved anywhere, so PassBundle deleted it.';
 const neverBackedUp = 'It was never backed up on this device.';
+const earlierCopyWords =
+    'This vault\'s file is damaged or missing. PassBundle can open its newest earlier copy instead.';
+const noEarlierCopy =
+    'This vault\'s file is damaged or missing, and there\'s no earlier copy of it here. Restore a backup of it.';
+const notNoted =
+    'PassBundle couldn\'t note when it was made, so Settings won\'t show it.';
+const newPasswordNotConfirmed =
+    'Your new master password is the one in use, but this device didn\'t confirm the save. If the power goes before you change something else, the old master password may open the vault instead.';
+
+/// Changes the last byte of a vault's file, as a failing disk could: it's
+/// damaged, which the core finds before any password. Its bytes now.
+List<int> damage(String path) {
+  final bytes = File(path).readAsBytesSync();
+  bytes[bytes.length - 1] ^= 1;
+  File(path).writeAsBytesSync(bytes);
+  return bytes;
+}
+
+/// A computer's own save and open dialogs, stood in for until the test
+/// ends: the save dialog answers [saveTo], and the open dialog nothing. What
+/// each was asked, in turn.
+List<MethodCall> dialogsStoodIn(WidgetTester tester, {String? saveTo}) {
+  final asked = <MethodCall>[];
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(Core.platform, (call) async {
+    switch (call.method) {
+      case 'saveFile':
+        asked.add(call);
+        return saveTo;
+      case 'pickFile':
+        asked.add(call);
+        return null;
+    }
+    throw MissingPluginException();
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(Core.platform, null));
+  return asked;
+}
+
+/// On a local vault's lock screen: [password] typed, and Unlock.
+Future<void> tryToUnlock(WidgetTester tester, String password) async {
+  await tester.enterText(
+    find.byKey(const ValueKey('local-unlock-password')),
+    password,
+  );
+  await tester.tap(find.text('Unlock'));
+  await tester.pump();
+}
 
 /// A login saved in the vault shown, through the core.
 Future<void> addLogin(WidgetTester tester, String name) async {
@@ -535,7 +598,7 @@ void main() {
       expect(find.byKey(const ValueKey('restore-replace')), findsNothing);
 
       // Restored as its own: open, shown, and listed as one made here is,
-      // "On this device" in the first color free.
+      // by the name the page showed, in the first color free.
       await tester.tap(find.byKey(const ValueKey('restore-own')));
       await pumpUntil(tester, find.byType(VaultScreen));
       keepOpen();
@@ -543,7 +606,7 @@ void main() {
       final restored = listed['id'] as String;
       expect(
         (listed['local'], listed['name'], listed['tone'], listed['state']),
-        (true, null, 'sapphire', 'unlocked'),
+        (true, 'Home', 'sapphire', 'unlocked'),
       );
       expect(Core.account, restored);
       expect(names(), ['Bank', 'Mail']);
@@ -557,10 +620,8 @@ void main() {
       await pickAndOpen(tester, backup, composed);
       expect(find.text('This vault is on this device already.'), findsOneWidget);
       expect(find.text('This backup: 2 items'), findsOneWidget);
-      expect(
-        find.text('On this device, On this device: 3 items'),
-        findsOneWidget,
-      );
+      // The vault here by the name it has here, the backup's.
+      expect(find.text('On this device, Home: 3 items'), findsOneWidget);
       expect(
         find.text('The vault on this device has 1 more save than this backup.'),
         findsOneWidget,
@@ -1025,6 +1086,342 @@ void main() {
         recorded().where((c) => c['host'] != 'vault.example.test'),
         isEmpty,
       );
+    },
+  );
+
+  testWidgets(
+    'a vault that doesn\'t open offers its newest earlier copy by its date beside restoring a backup; chosen, that copy is the vault, the damaged file kept, and it opens with its master password',
+    (tester) async {
+      wide(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      // Made, then Mail, then Bank: the earlier copy has Mail.
+      final id = await vaultWith(tester, items: ['Mail', 'Bank']);
+      Core().lock(id);
+      final folder = '$dir/local/$id';
+      final damaged = damage('$folder/vault');
+      final copy = File('$folder/previous-1');
+      final copyBytes = copy.readAsBytesSync();
+      final day = madeOn(copy.lastModifiedSync().toIso8601String());
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.text('Unlock Home'));
+      final offered = find.byKey(const ValueKey('local-earlier-copy'));
+      expect(offered, findsNothing);
+      await tryToUnlock(tester, composed);
+      await pumpUntil(tester, find.text(earlierCopyWords));
+      // Beside "Restore a backup", by its date; nothing changed yet.
+      expect(find.byKey(const ValueKey('local-restore')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: offered,
+          matching: find.text('Open the copy from $day'),
+        ),
+        findsOneWidget,
+      );
+      expect(File('$folder/vault').readAsBytesSync(), damaged);
+      expect(File('$folder/damaged-1').existsSync(), isFalse);
+      // Chosen: the copy is the vault, and the damaged file is kept.
+      await tester.tap(offered);
+      await pumpUntil(
+        tester,
+        find.byKey(const ValueKey('local-earlier-copy-note')),
+      );
+      expect(
+        find.text(
+          'PassBundle put back the copy from $day. Changes made after it aren\'t in it. Type the master password to open it.',
+        ),
+        findsOneWidget,
+      );
+      expect(offered, findsNothing);
+      expect(find.byKey(const ValueKey('local-restore')), findsNothing);
+      expect(File('$folder/vault').readAsBytesSync(), copyBytes);
+      expect(File('$folder/damaged-1').readAsBytesSync(), damaged);
+      // It opens with its master password as usual, typed decomposed.
+      await tryToUnlock(tester, decomposed);
+      await pumpUntil(tester, find.byType(VaultScreen));
+      expect(names(), ['Mail']);
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'with no whole earlier copy none is offered, only restoring a backup',
+    (tester) async {
+      wide(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      // Made, and never saved again: it has no earlier copy.
+      final bare = await vaultWith(tester, name: 'Bare');
+      Core().lock(bare);
+      damage('$dir/local/$bare/vault');
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.text('Unlock Bare'));
+      await tryToUnlock(tester, composed);
+      await pumpUntil(tester, find.text(noEarlierCopy));
+      expect(find.byKey(const ValueKey('local-earlier-copy')), findsNothing);
+      expect(find.byKey(const ValueKey('local-restore')), findsOneWidget);
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'where local vaults aren\'t allowed, a read-only vault that doesn\'t open still offers its earlier copy and puts it back, and restoring a backup isn\'t offered',
+    (tester) async {
+      wide(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      final home = await vaultWith(tester, items: ['Mail', 'Bank']);
+      Core().lock(home);
+      final folder = '$dir/local/$home';
+      final damaged = damage('$folder/vault');
+      final copyBytes = File('$folder/previous-1').readAsBytesSync();
+      Core().testManaged({'LocalVaults': 'off'});
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.text('Unlock Home'));
+      expect(find.byKey(const ValueKey('read-only-words')), findsOneWidget);
+      await tryToUnlock(tester, composed);
+      await pumpUntil(tester, find.text(earlierCopyWords));
+      // The copy, since putting back an earlier save changes nothing in the
+      // vault; no restore, which would.
+      expect(find.byKey(const ValueKey('local-earlier-copy')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-restore')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('local-earlier-copy')));
+      await pumpUntil(
+        tester,
+        find.byKey(const ValueKey('local-earlier-copy-note')),
+      );
+      expect(File('$folder/vault').readAsBytesSync(), copyBytes);
+      expect(File('$folder/damaged-1').readAsBytesSync(), damaged);
+      // It opens, read-only.
+      await tryToUnlock(tester, decomposed);
+      await pumpUntil(tester, find.byType(VaultScreen));
+      expect(names(), ['Mail']);
+      expect(find.byKey(const ValueKey('read-only')), findsOneWidget);
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'the reminder says when the last backup was once the vault changed since and that backup is over 30 days old',
+    (tester) async {
+      wide(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      final id = await vaultWith(
+        tester,
+        items: ['One', 'Two', 'Three', 'Four', 'Five'],
+      );
+      final out = Directory.systemTemp.createTempSync('pb-backups-').path;
+      final saved = await tester.runAsync(
+        () => Core.localBackup(id, '$out/Home.pbvault'),
+      );
+      expect(saved!.ok, isTrue, reason: saved.error);
+      // That backup 40 days ago: when it was is in local.json, in the
+      // test's own folder.
+      final list = File('$dir/local.json');
+      final listed = jsonDecode(list.readAsStringSync()) as Map<String, dynamic>;
+      final entry = (listed['vaults'] as List)
+          .cast<Map<String, dynamic>>()
+          .singleWhere((vault) => vault['id'] == id);
+      final then = DateTime.now().subtract(const Duration(days: 40));
+      (entry['lastBackup'] as Map)['at'] = then.millisecondsSinceEpoch;
+      list.writeAsStringSync(jsonEncode(listed));
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      // Not changed since: no reminder, however old the backup.
+      expect(find.byKey(const ValueKey('backup-reminder')), findsNothing);
+      await addLogin(tester, 'Six');
+      vaultChanged.value++;
+      await pumpUntil(tester, find.byKey(const ValueKey('backup-reminder')));
+      expect(
+        find.text(
+          'This vault has changed since its last backup, on ${madeOn(then.toIso8601String())}. Save a new one.',
+        ),
+        findsOneWidget,
+      );
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a backup PassBundle couldn\'t note the time of (its list of vaults isn\'t a form it reads) is saved, and says Settings won\'t show it',
+    (tester) async {
+      wide(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      final id = await vaultWith(tester, items: ['Mail']);
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      // local.json, in the test's own folder, as something the core never
+      // writes over.
+      final list = File('$dir/local.json');
+      list.writeAsStringSync('[]');
+      final out = Directory.systemTemp.createTempSync('pb-backups-').path;
+      debugBackupPath = '$out/Home.pbvault';
+      await tester.tap(await menuEntry(tester, 'Save a backup'));
+      await pumpUntil(
+        tester,
+        find.text('Saved a backup to Home.pbvault. $notNoted'),
+      );
+      expect(File('$out/Home.pbvault').readAsBytesSync(), vaultFile(dir, id));
+      expect(list.readAsStringSync(), '[]');
+      expect(Core().localBackupStatus(id)['lastBackup'], isNull);
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a phone\'s backup the picker kept, whose time PassBundle couldn\'t note, says Settings won\'t show it',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final phone = PhoneStandIn(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      final id = await vaultWith(tester, items: ['Mail']);
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      final tile = find.byKey(const ValueKey('settings-backup'));
+      await tester.scrollUntilVisible(
+        tile,
+        100,
+        scrollable: find
+            .descendant(
+              of: find.byType(SettingsPage),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      File('$dir/local.json').writeAsStringSync('[]');
+      await tester.tap(tile);
+      await pumpUntil(tester, find.text('$handedOnWords $notNoted'));
+      expect(
+        File(
+          '${phone.exports.path}/${phone.handedOn.single}',
+        ).readAsBytesSync(),
+        vaultFile(dir, id),
+      );
+      expect(Core().localBackupStatus(id)['lastBackup'], isNull);
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a new master password the disk didn\'t confirm says so in the core\'s words, is the one in use, and offers a backup',
+    (tester) async {
+      wide(tester);
+      openEmpty();
+      recordNetwork();
+      final id = await vaultWith(tester, items: ['Mail']);
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      await tapInSettings(tester, 'settings-change-password');
+      await tester.pumpAndSettle();
+      const newPassword = 'Hx7\$kTq2-Rn5!wBéz8mc';
+      for (final (key, text) in [
+        ('current-password', composed),
+        ('new-password', newPassword),
+        ('new-password-again', newPassword),
+      ]) {
+        await tester.enterText(find.byKey(ValueKey(key)), text);
+        await tester.pump();
+      }
+      // The core's test hook: this vault's next save isn't confirmed.
+      Core().testUnconfirmed(id);
+      await tester.tap(find.byKey(const ValueKey('new-password-change')));
+      await pumpUntil(tester, find.byKey(const ValueKey('new-password-done')));
+      expect(find.text(newPasswordNotConfirmed), findsOneWidget);
+      expect(find.text('Changed the master password.'), findsNothing);
+      expect(find.text(oldBackupsSentence), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('new-password-save-backup')),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      // In use: locked, it opens with the new one, not the old one.
+      Core().lock(id);
+      expect(
+        (await tester.runAsync(() => Core.localOpen(composed)))!.ok,
+        isFalse,
+      );
+      expect(
+        (await tester.runAsync(() => Core.localOpen(newPassword)))!.ok,
+        isTrue,
+      );
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a computer\'s save dialog is told it\'s for a backup, not an export',
+    (tester) async {
+      wide(tester);
+      final dir = openEmpty();
+      recordNetwork();
+      final id = await vaultWith(tester, items: ['Mail']);
+      final out = Directory.systemTemp.createTempSync('pb-backups-').path;
+      final asked = dialogsStoodIn(tester, saveTo: '$out/Chosen.pbvault');
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      await tester.tap(await menuEntry(tester, 'Save a backup'));
+      await pumpUntil(tester, find.text('Saved a backup to Chosen.pbvault.'));
+      final save = Map<String, dynamic>.from(
+        asked.singleWhere((c) => c.method == 'saveFile').arguments as Map,
+      );
+      expect(save['backup'], isTrue);
+      expect(save['name'], startsWith('Home backup '));
+      expect(File('$out/Chosen.pbvault').readAsBytesSync(), vaultFile(dir, id));
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a computer\'s save dialog for the sheet is told it\'s for the sheet, not an export',
+    (tester) async {
+      wide(tester);
+      openEmpty();
+      recordNetwork();
+      await vaultWith(tester);
+      final out = Directory.systemTemp.createTempSync('pb-sheet-').path;
+      final asked = dialogsStoodIn(tester, saveTo: '$out/Chosen.pdf');
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      await tester.tap(await menuEntry(tester, 'Save the sheet'));
+      await pumpUntil(tester, find.text('Saved the sheet to Chosen.pdf.'));
+      final save = Map<String, dynamic>.from(
+        asked.singleWhere((c) => c.method == 'saveFile').arguments as Map,
+      );
+      expect(save, {'name': 'PassBundle sheet.pdf', 'sheet': true});
+      expect(File('$out/Chosen.pdf').existsSync(), isTrue);
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a computer\'s open dialog is told it\'s for a backup to restore, not an import',
+    (tester) async {
+      wide(tester);
+      openEmpty();
+      recordNetwork();
+      await vaultWith(tester, items: ['Mail']);
+      final asked = dialogsStoodIn(tester);
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      await tapInSettings(tester, 'settings-restore');
+      await pumpUntil(tester, find.byKey(const ValueKey('restore-choose')));
+      await tester.tap(find.byKey(const ValueKey('restore-choose')));
+      await waitFor(tester, () => asked.any((c) => c.method == 'pickFile'));
+      expect(
+        Map<String, dynamic>.from(
+          asked.singleWhere((c) => c.method == 'pickFile').arguments as Map,
+        ),
+        {'limit': largestBackup, 'restore': true},
+      );
+      expect(recorded(), isEmpty);
     },
   );
 }
