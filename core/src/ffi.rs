@@ -326,6 +326,7 @@ fn local_failed(error: LocalError) -> Value {
             answer["unknownCharacter"] = json!(unknown_character);
         }
         LocalError::Off { why, .. } => answer["off"] = json!(why.why()),
+        LocalError::UseMasterPassword { .. } => answer["useMasterPassword"] = json!(true),
         _ => {}
     }
     answer
@@ -977,9 +978,16 @@ fn method() -> &'static str {
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_status(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
-        let status = biometric_status_here(app.biometric_status());
-        json!({ "status": status, "method": method() })
+    with_accounts_waiting(|accounts| {
+        // A local vault's is under its id here (piece 8).
+        if accounts.is_local(&account) {
+            let status = biometric_status_here(accounts.local_biometric_status(&account));
+            return json!({ "status": status, "method": method() });
+        }
+        on_account(accounts, &account, NotLocal::Account, |app| {
+            let status = biometric_status_here(app.biometric_status());
+            json!({ "status": status, "method": method() })
+        })
     })
 }
 
@@ -1029,11 +1037,19 @@ pub extern "C" fn pb_start_agent() -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_enroll(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
-        match app.enroll_biometric() {
-            Ok(on) => json!({ "ok": true, "on": on }),
-            Err(e) => failed(e),
+    with_accounts_waiting(|accounts| {
+        if accounts.is_local(&account) {
+            return match accounts.local_biometric_enroll(&account) {
+                Ok(on) => json!({ "ok": true, "on": on }),
+                Err(e) => local_failed(e),
+            };
         }
+        on_account(accounts, &account, NotLocal::Account, |app| {
+            match app.enroll_biometric() {
+                Ok(on) => json!({ "ok": true, "on": on }),
+                Err(e) => failed(e),
+            }
+        })
     })
 }
 
@@ -1044,11 +1060,21 @@ pub unsafe extern "C" fn pb_biometric_enroll(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_unlock(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
-        match app.unlock_with_biometric() {
-            Ok(unlocked) => json!({ "ok": true, "unlocked": unlocked }),
-            Err(e) => failed(e),
+    with_accounts_waiting(|accounts| {
+        // A key a local vault's header doesn't take asks for the master
+        // password, and the agent keeps it (`useMasterPassword`).
+        if accounts.is_local(&account) {
+            return match accounts.local_biometric_unlock(&account, method()) {
+                Ok(unlocked) => json!({ "ok": true, "unlocked": unlocked }),
+                Err(e) => local_failed(e),
+            };
         }
+        on_account(accounts, &account, NotLocal::Account, |app| {
+            match app.unlock_with_biometric() {
+                Ok(unlocked) => json!({ "ok": true, "unlocked": unlocked }),
+                Err(e) => failed(e),
+            }
+        })
     })
 }
 
@@ -1059,8 +1085,13 @@ pub unsafe extern "C" fn pb_biometric_unlock(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_biometric_remove(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_waiting_or(&account, NotLocal::NotYet, |app| {
-        done(app.remove_biometric())
+    with_accounts_waiting(|accounts| {
+        if accounts.is_local(&account) {
+            return done(accounts.remove_local_biometric(&account));
+        }
+        on_account(accounts, &account, NotLocal::Account, |app| {
+            done(app.remove_biometric())
+        })
     })
 }
 
@@ -1077,7 +1108,13 @@ pub unsafe extern "C" fn pb_biometric_remove(account: *const c_char) -> *mut c_c
 #[no_mangle]
 pub unsafe extern "C" fn pb_pin_status(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_or(&account, NotLocal::NotYet, |app| pin_status(app))
+    with_accounts(|accounts| {
+        let secrets = accounts.secrets();
+        if let Some(vault) = accounts.local(&account) {
+            return local_pin_status(vault, &*secrets);
+        }
+        on_account(accounts, &account, NotLocal::Account, |app| pin_status(app))
+    })
 }
 
 fn pin_status(app: &App) -> Value {
@@ -1085,6 +1122,17 @@ fn pin_status(app: &App) -> Value {
         "ok": true,
         "status": app.pin_status().name(),
         "openedWithPin": app.opened_with_pin(),
+        "minCharacters": crate::pin::MIN_CHARACTERS,
+        "maxCharacters": crate::pin::MAX_CHARACTERS,
+    })
+}
+
+/// A local vault's, as `pin_status` (piece 8): never "policy".
+fn local_pin_status(vault: &LocalVault, secrets: &dyn SecretStore) -> Value {
+    json!({
+        "ok": true,
+        "status": vault.pin_status(secrets).name(),
+        "openedWithPin": vault.opened_with_pin(),
         "minCharacters": crate::pin::MIN_CHARACTERS,
         "maxCharacters": crate::pin::MAX_CHARACTERS,
     })
@@ -1105,7 +1153,9 @@ pub unsafe extern "C" fn pb_pin_set(
     let account = text(account);
     let master_password = Zeroizing::new(text(master_password));
     let pin = Zeroizing::new(text(pin));
-    with_app_or(&account, NotLocal::NotYet, |app| {
+    // A local vault's takes its master password as bytes:
+    // `pb_local_pin_set`.
+    with_app_or(&account, NotLocal::PasswordAsText, |app| {
         done(app.set_pin(&master_password, &pin))
     })
 }
@@ -1121,15 +1171,31 @@ pub unsafe extern "C" fn pb_pin_set(
 pub unsafe extern "C" fn pb_pin_unlock(account: *const c_char, pin: *const c_char) -> *mut c_char {
     let account = text(account);
     let pin = Zeroizing::new(text(pin));
-    with_app_or(&account, NotLocal::NotYet, |app| {
-        match app.unlock_with_pin(&pin) {
-            Ok(()) => json!({ "ok": true }),
-            Err(e) => {
-                let mut answer = failed(e);
-                answer["pinOn"] = json!(app.pin_status() == crate::app::PinStatus::On);
-                answer
-            }
+    with_accounts(|accounts| {
+        // A local vault's (piece 8): a PIN its header doesn't take asks for
+        // the master password (`useMasterPassword`), with the PIN kept.
+        let secrets = accounts.secrets();
+        if let Some(vault) = accounts.local(&account) {
+            return match vault.unlock_with_pin(&*secrets, &pin) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => {
+                    let mut answer = local_failed(e);
+                    answer["pinOn"] =
+                        json!(vault.pin_status(&*secrets) == crate::app::PinStatus::On);
+                    answer
+                }
+            };
         }
+        on_account(accounts, &account, NotLocal::Account, |app| {
+            match app.unlock_with_pin(&pin) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => {
+                    let mut answer = failed(e);
+                    answer["pinOn"] = json!(app.pin_status() == crate::app::PinStatus::On);
+                    answer
+                }
+            }
+        })
     })
 }
 
@@ -1140,9 +1206,18 @@ pub unsafe extern "C" fn pb_pin_unlock(account: *const c_char, pin: *const c_cha
 #[no_mangle]
 pub unsafe extern "C" fn pb_pin_remove(account: *const c_char) -> *mut c_char {
     let account = text(account);
-    with_app_or(&account, NotLocal::NotYet, |app| {
-        app.remove_pin();
-        pin_status(app)
+    with_accounts(|accounts| {
+        let secrets = accounts.secrets();
+        if let Some(vault) = accounts.local(&account) {
+            return match vault.remove_pin() {
+                Ok(()) => local_pin_status(vault, &*secrets),
+                Err(e) => local_failed(e),
+            };
+        }
+        on_account(accounts, &account, NotLocal::Account, |app| {
+            app.remove_pin();
+            pin_status(app)
+        })
     })
 }
 
@@ -2466,9 +2541,12 @@ pub(crate) fn unlock_with_master_password(account: &str, password: &str) -> Valu
 /// An unlocked account's user key, for the phone app to seal for that
 /// account's biometric unlock (android.rs, or `pb_user_key` for iOS's
 /// Keychain). None while it's locked or busy, and while the vault is one a
-/// PIN opened.
+/// PIN opened. A local vault's too, by its id here (piece 8).
 #[cfg(any(phone, target_os = "macos"))]
 pub(crate) fn user_key_for_biometric(account: &str) -> Option<Zeroizing<Vec<u8>>> {
+    if let Some(key) = local_user_key_for_biometric(account) {
+        return key;
+    }
     on_phone(account, |app| {
         // Never from a vault a PIN opened: the master password unlocks it
         // first (app/pin.rs).
@@ -2479,21 +2557,51 @@ pub(crate) fn user_key_for_biometric(account: &str) -> Option<Zeroizing<Vec<u8>>
     })
 }
 
+/// A local vault's user key, for the Mac's and Android's own biometric
+/// store (piece 8): Some(None) for a local vault that's locked, busy, or
+/// one a PIN opened; None when `account` isn't a local vault's.
+#[cfg(any(phone, target_os = "macos"))]
+fn local_user_key_for_biometric(account: &str) -> Option<Option<Zeroizing<Vec<u8>>>> {
+    let Some(mut guard) = accounts_now() else {
+        return Some(None);
+    };
+    let accounts = guard.as_mut()?;
+    lock_if_due(accounts);
+    let vault = accounts.local(account)?;
+    Some(
+        vault
+            .user_key_for_biometric()
+            .map(|key| Zeroizing::new(key.to_bytes().to_vec())),
+    )
+}
+
 /// The account a phone's biometric key is given back to, after its prompt:
 /// the error's words when it isn't here or the core is busy.
 #[cfg(any(phone, target_os = "macos"))]
 fn for_biometric(
     account: &str,
     key: &[u8],
+    unlocking: bool,
     call: impl FnOnce(&mut App, crate::crypto::SymmetricKey) -> crate::Result<()>,
 ) -> Result<(), String> {
     let Some(mut guard) = accounts_now() else {
         return Err("PassBundle is busy; try again.".into());
     };
     let accounts = guard.as_mut().ok_or_else(|| Error::SignedOut.to_string())?;
-    // A local vault's biometrics are piece 8's.
+    // A local vault's: only to unlock (approving a sign-in is an account's),
+    // and a key its header doesn't take asks for the master password and
+    // is kept (piece 8).
     if accounts.is_local(account) {
-        return Err(NotLocal::NotYet.words().into());
+        if !unlocking {
+            return Err(NotLocal::Account.words().into());
+        }
+        let key = crate::crypto::SymmetricKey::from_bytes(key).map_err(|e| e.to_string())?;
+        let vault = accounts
+            .local(account)
+            .ok_or_else(|| Error::SignedOut.to_string())?;
+        return vault
+            .unlock_with_biometric_key(&key, method())
+            .map_err(|e| e.to_string());
     }
     let app = (!account.is_empty())
         .then(|| accounts.app(account))
@@ -2522,7 +2630,7 @@ pub(crate) fn confirm_approval_with_key_for_biometric(
     account: &str,
     key: &[u8],
 ) -> Result<(), String> {
-    for_biometric(account, key, App::confirm_approval_with_key)
+    for_biometric(account, key, false, App::confirm_approval_with_key)
 }
 
 /// Opens an account's kept vault with the user key the phone app's
@@ -2531,7 +2639,7 @@ pub(crate) fn confirm_approval_with_key_for_biometric(
 /// otherwise.
 #[cfg(any(phone, target_os = "macos"))]
 pub(crate) fn unlock_with_key_for_biometric(account: &str, key: &[u8]) -> Result<(), String> {
-    for_biometric(account, key, App::unlock_with_key)
+    for_biometric(account, key, true, App::unlock_with_key)
 }
 
 /// When to lock by itself: `lockAfterMinutes` (null: only when the app
@@ -6202,10 +6310,9 @@ pub unsafe extern "C" fn pb_local_open(
 ) -> *mut c_char {
     let id = text(id);
     let password = password_bytes(password, len);
-    with_accounts_waiting(|accounts| match accounts.local(&id) {
-        Some(vault) => local_done(vault.unlock(&password)),
-        None => local_failed(LocalError::Missing),
-    })
+    // After the master password: its PIN and biometric key checked against
+    // what it opened, and "Checking it's remembered" passed (piece 8).
+    with_accounts_waiting(|accounts| local_done(accounts.local_open(&id, &password)))
 }
 
 /// A local vault whose file doesn't open (`pb_local_open` answers
@@ -6273,13 +6380,13 @@ pub unsafe extern "C" fn pb_local_new_password(
     let id = text(id);
     let current = password_bytes(current, current_len);
     let new = password_bytes(new, new_len);
-    with_accounts_waiting(|accounts| match accounts.local(&id) {
-        Some(vault) => match vault.change_password(&current, &new) {
+    // Its PIN and biometric key go: they opened the old one (piece 8).
+    with_accounts_waiting(
+        |accounts| match accounts.local_new_password(&id, &current, &new) {
             Ok(left) => json!({ "ok": true, "oldCopies": left.len() }),
             Err(e) => local_failed(e),
         },
-        None => local_failed(LocalError::Missing),
-    })
+    )
 }
 
 /// The master password, for an item of a local vault that asks for it
@@ -6454,6 +6561,62 @@ pub unsafe extern "C" fn pb_local_backup_not_now(id: *const c_char) -> *mut c_ch
     let id = text(id);
     with_accounts(|accounts| match accounts.local(&id) {
         Some(vault) => local_done(vault.backup_not_now()),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// Sets a local vault's PIN, while it's open (DESIGN.md in the meta repo,
+/// "PIN and biometrics (piece 8)"): its master password as bytes and a
+/// length, checked first in NFC, and the PIN as text, as typed, as an
+/// account's. `{ok}`, or the words to show. Neither is kept; both are wiped
+/// when the call is done.
+///
+/// # Safety
+/// `id` and `pin` are each null or a NUL-terminated UTF-8 string, and
+/// `password` is null or points to `len` readable bytes, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_pin_set(
+    id: *const c_char,
+    password: *const u8,
+    len: usize,
+    pin: *const c_char,
+) -> *mut c_char {
+    let id = text(id);
+    let password = password_bytes(password, len);
+    let pin = Zeroizing::new(text(pin));
+    with_accounts_waiting(|accounts| {
+        let secrets = accounts.secrets();
+        match accounts.local(&id) {
+            Some(vault) => local_done(vault.set_pin(&*secrets, &password, &pin)),
+            None => local_failed(LocalError::Missing),
+        }
+    })
+}
+
+/// Whether "Checking it's remembered" asks for a local vault's master
+/// password now (piece 8): `{ok, due}`. The screens ask only where a PIN
+/// or biometrics is on.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_remembered(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts(|accounts| match accounts.local(&id) {
+        Some(vault) => json!({ "ok": true, "due": vault.remembered_due() }),
+        None => local_failed(LocalError::Missing),
+    })
+}
+
+/// "Not now" to "Checking it's remembered": it asks again in a day. `{ok}`.
+///
+/// # Safety
+/// `id` is null or a NUL-terminated UTF-8 string, for the call.
+#[no_mangle]
+pub unsafe extern "C" fn pb_local_remembered_not_now(id: *const c_char) -> *mut c_char {
+    let id = text(id);
+    with_accounts(|accounts| match accounts.local(&id) {
+        Some(vault) => local_done(vault.remembered_not_now()),
         None => local_failed(LocalError::Missing),
     })
 }

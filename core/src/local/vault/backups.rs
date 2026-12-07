@@ -155,6 +155,10 @@ impl LocalVault {
         let (kept, body) = local.restore_new(backup)?;
         let mut vault = LocalVault::locked(local, kept.id().clone());
         vault.opened(kept, body);
+        // A vault of its own here, with no PIN or biometrics, and no dates
+        // for "Checking it's remembered" yet: they start when it's next
+        // opened with its master password, or a PIN or biometrics is turned
+        // on (piece 8, vault/unlock.rs).
         Ok(vault)
     }
 

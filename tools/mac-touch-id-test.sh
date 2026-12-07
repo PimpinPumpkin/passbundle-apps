@@ -7,7 +7,10 @@
 # account's file and its modes, and, where the Mac has one, the real Secure
 # Enclave: a key it keeps seals and opens a user key, one that needs Touch
 # ID opens nothing without it, and a PIN's record opens only as its own
-# account's. It never shows a prompt or touches a keychain. With the core
+# account's. A vault on this device's (piece 8): its seals and its file named
+# by this device's id for it (the vectors' local-vault-v1.json, `pin`), never
+# the vault id in its file, beside an account's, each opening only as its
+# own. It never shows a prompt or touches a keychain. With the core
 # (built with its ffi feature), it also checks the app finds the core's
 # functions for both; with its test-hooks feature too, that the core seals
 # and opens a PIN's record through the app's seal.
@@ -38,4 +41,5 @@ EOF
     exit 1
   fi
 fi
-"$work/touch-id-test" "$root/core/tests/vectors/mac-local-v1.json" "$root/core/tests/vectors/pin-unlock-v1.json" ${core:+"$core"}
+"$work/touch-id-test" "$root/core/tests/vectors/mac-local-v1.json" "$root/core/tests/vectors/pin-unlock-v1.json" \
+  "$root/core/tests/vectors/local-vault-v1.json" ${core:+"$core"}

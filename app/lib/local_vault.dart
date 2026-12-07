@@ -15,7 +15,12 @@
 // page of its own; and a new master password. All accounts with a local
 // vault's items and asking where a new item goes are vault.dart's and
 // accounts.dart's. Raising the KDF settings waits for the app's defaults to
-// change, and "Checking it's remembered" is piece 8's.
+// change.
+//
+// Piece 8 ("PIN and biometrics (piece 8)" there): the lock screen with a
+// PIN and biometrics, as an account's, and "Checking it's remembered"; the
+// switches are in Settings' "This vault" (settings.dart), and a new master
+// password says what it turned off and offers each again.
 import 'dart:async';
 import 'dart:io';
 
@@ -24,9 +29,11 @@ import 'package:flutter/services.dart';
 
 import 'accounts.dart';
 import 'core.dart';
+import 'pin.dart';
 import 'secret_copy.dart';
 import 'theme.dart';
 import 'transfer.dart' show vaultChanged;
+import 'unlock_offer.dart' show turnOnBiometric;
 import 'updates.dart';
 import 'vault.dart' show madeOn;
 import 'widgets.dart';
@@ -624,20 +631,33 @@ Future<String?> saveSheet() async {
   }
 }
 
+/// "Checking it's remembered" (DESIGN.md in the meta repo, "PIN and
+/// biometrics (piece 8)"), over the master password's field where a PIN or
+/// biometrics is on and a check is due, word for word.
+const rememberedWords =
+    'Type your master password this time, to check you still remember it. Nobody can reset it if it\'s forgotten.';
+
 /// A local vault's lock screen: its name, "On this device only", and its
-/// master password (as bytes; no PIN or biometrics before piece 8, and no
-/// hint), with the core's words for a wrong one. Where local vaults aren't
-/// allowed, the words for one that's here. Switch account with others
-/// here, and Delete this vault where an account's has Sign out. A vault
-/// whose file the core says isn't whole (`notWhole`, whatever password is
-/// typed) offers restoring a backup ([AccountsMenu.onRestore]), and its
-/// newest earlier copy that's whole, by its date, where the core has one
-/// (`previous`, `previousAt`): "Open the copy from" its date puts it back
-/// ([Core.localUsePrevious]), and it then opens with its master password.
-/// Where local vaults aren't allowed, restoring a backup isn't offered, and
-/// why is said; the earlier copy still is, since putting back an earlier
-/// save changes nothing in the vault (DESIGN.md in the meta repo, "The
-/// managed setting (piece 6)").
+/// master password (as bytes, and no hint), with the core's words for a
+/// wrong one. With a PIN (piece 8), its field first, as an account's, with
+/// the way to the master password and back; with biometrics, their button,
+/// and on a phone and the Mac their prompt by itself as the app opens and
+/// comes back locked ([promptBiometric]). Where "Checking it's remembered"
+/// is due and a PIN or biometrics is on, the master password first, with
+/// its words and "Not now". A PIN's or a biometric key the vault's file
+/// doesn't take (`useMasterPassword`) brings the master password's field,
+/// with the core's words. Where local vaults aren't allowed, the words for
+/// one that's here. Switch account with others here, and Delete this vault
+/// where an account's has Sign out. A vault whose file the core says isn't
+/// whole (`notWhole`, whatever password, PIN, or key is tried) offers
+/// restoring a backup ([AccountsMenu.onRestore]), and its newest earlier
+/// copy that's whole, by its date, where the core has one (`previous`,
+/// `previousAt`): "Open the copy from" its date puts it back
+/// ([Core.localUsePrevious]), and it then opens as usual. Where local
+/// vaults aren't allowed, restoring a backup isn't offered, and why is said;
+/// the earlier copy still is, since putting back an earlier save changes
+/// nothing in the vault (DESIGN.md in the meta repo, "The managed setting
+/// (piece 6)").
 class LocalUnlockScreen extends StatefulWidget {
   const LocalUnlockScreen({
     super.key,
@@ -646,13 +666,22 @@ class LocalUnlockScreen extends StatefulWidget {
     required this.onDelete,
     this.readOnlyWords,
     this.menu,
+    this.promptBiometric = false,
+    this.onPrompted,
   });
 
   final String name;
-  final VoidCallback onUnlocked;
+
+  /// Opened: with its master password (true), or a PIN or biometrics.
+  final ValueChanged<bool> onUnlocked;
   final VoidCallback onDelete;
   final String? readOnlyWords;
   final AccountsMenu? menu;
+
+  /// On a phone and the Mac, as the app opens or comes back to the front
+  /// locked: ask for biometrics by itself, once ([onPrompted] says it was).
+  final bool promptBiometric;
+  final VoidCallback? onPrompted;
 
   @override
   State<LocalUnlockScreen> createState() => _LocalUnlockScreenState();
@@ -660,12 +689,33 @@ class LocalUnlockScreen extends StatefulWidget {
 
 class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   final password = TextEditingController();
+  final passwordFocus = FocusNode();
+  final pin = TextEditingController();
+  final pinFocus = FocusNode();
   String? error;
   bool working = false;
   bool hidden = true;
 
   /// The core said its file isn't whole: restoring a backup is offered.
   bool damaged = false;
+
+  /// "Windows Hello", "Touch ID", or the phone's name for it, when this
+  /// vault can unlock with it here.
+  String? method;
+  bool biometricKnown = false;
+
+  /// It has a PIN here, and the screen shows its field rather than the
+  /// master password's ([usingPin]), until the person asks for that.
+  bool pinOn = false;
+  bool usingPin = false;
+
+  /// "Checking it's remembered" is due ([rememberedDue]), and shown while
+  /// a PIN or biometrics is on, until "Not now".
+  bool rememberedDue = false;
+  bool get checking => rememberedDue && (pinOn || method != null);
+
+  /// The prompt asked for by itself is up.
+  bool prompting = false;
 
   /// Its newest earlier copy that's whole, when the core offers one for a
   /// file that isn't (`previousAt`, milliseconds since 1970), and what
@@ -674,10 +724,150 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   String? putBack;
 
   @override
+  void initState() {
+    super.initState();
+    final remembered = Core().localRemembered(Core.account);
+    rememberedDue = remembered['due'] == true;
+    Core.biometricStatus().then((status) {
+      if (!mounted) return;
+      final setUp = status['status'] == 'setUp';
+      biometricKnown = true;
+      if (setUp) setState(() => method = status['method'] as String);
+      if (setUp) {
+        promptIfAsked();
+      } else if (isPhone) {
+        focusField();
+      }
+    });
+    Core.pinStatus().then((status) {
+      if (!mounted || status['status'] != 'on') return;
+      // The PIN's field, unless the person is already typing their master
+      // password, or the check asks for it.
+      final switching = !working && password.text.isEmpty && !rememberedDue;
+      setState(() {
+        pinOn = true;
+        if (switching) usingPin = true;
+      });
+      if (switching && (!isPhone || (biometricKnown && method == null))) {
+        focusField();
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(LocalUnlockScreen old) {
+    super.didUpdateWidget(old);
+    if (widget.promptBiometric && !old.promptBiometric) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) promptIfAsked();
+      });
+    }
+  }
+
+  @override
   void dispose() {
     password.clear();
     password.dispose();
+    passwordFocus.dispose();
+    pin.clear();
+    pin.dispose();
+    pinFocus.dispose();
     super.dispose();
+  }
+
+  /// The field shown, once it's drawn: the PIN's or the master password's.
+  void focusField() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) (usingPin ? pinFocus : passwordFocus).requestFocus();
+    });
+  }
+
+  /// The PIN's field, or the master password's.
+  void usePin(bool on) {
+    setState(() {
+      usingPin = on;
+      error = null;
+      pin.clear();
+    });
+    focusField();
+  }
+
+  /// The phone's own prompt, or the Mac's Touch ID, by itself when the app
+  /// asks for it: once, and not while the check asks for the master
+  /// password. Cancelling it leaves the field.
+  void promptIfAsked() {
+    if (!ownBiometrics ||
+        !widget.promptBiometric ||
+        method == null ||
+        working ||
+        prompting ||
+        checking) {
+      return;
+    }
+    prompting = true;
+    widget.onPrompted?.call();
+    unlockWithBiometric(byItself: true).whenComplete(() => prompting = false);
+  }
+
+  /// "Not now" to the check: it asks again in a day; the PIN and
+  /// biometrics as on any other day.
+  void notNow() {
+    Core().localRememberedNotNow(Core.account);
+    setState(() {
+      rememberedDue = false;
+      error = null;
+      if (pinOn && password.text.isEmpty) usingPin = true;
+    });
+    focusField();
+  }
+
+  /// A PIN's or a biometric key the vault's file didn't take: the master
+  /// password, which tells an old key from a changed file.
+  void toMasterPassword(Answer answer) {
+    if (answer.body['useMasterPassword'] == true) usingPin = false;
+  }
+
+  Future<void> unlockWithBiometric({bool byItself = false}) async {
+    setState(() {
+      if (!byItself) working = true;
+      error = null;
+    });
+    final answer = await whileBusy(Core.unlockWithBiometric);
+    if (!mounted) return;
+    if (answer.ok && answer.body['unlocked'] == true) {
+      widget.onUnlocked(false);
+      return;
+    }
+    setState(() {
+      working = false;
+      error = answer.ok ? null : answer.error;
+      toMasterPassword(answer);
+      if (!answer.ok) sawDamage(answer);
+    });
+    if (byItself || !answer.ok) focusField();
+  }
+
+  Future<void> unlockWithPin() async {
+    final typed = pin.text;
+    pin.clear();
+    setState(() {
+      working = true;
+      error = null;
+    });
+    final answer = await whileBusy(() => Core.unlockWithPin(typed));
+    if (!mounted) return;
+    if (answer.ok) {
+      widget.onUnlocked(false);
+      return;
+    }
+    setState(() {
+      working = false;
+      error = answer.error;
+      if (answer.body['pinOn'] == false) pinOn = usingPin = false;
+      toMasterPassword(answer);
+      sawDamage(answer);
+    });
+    focusField();
   }
 
   Future<void> unlock() async {
@@ -690,17 +880,24 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
     final answer = await whileBusy(() => Core.localOpen(typed));
     if (!mounted) return;
     if (answer.ok) {
-      widget.onUnlocked();
+      widget.onUnlocked(true);
       return;
     }
     setState(() {
       working = false;
       error = answer.error;
-      damaged = answer.body['notWhole'] == true;
-      earlierCopy = damaged && answer.body['previous'] == true
-          ? answer.body['previousAt'] as num?
-          : null;
+      sawDamage(answer);
     });
+  }
+
+  /// A file that isn't whole, whether the master password, a PIN, or a
+  /// biometric key was tried: restoring a backup, and its earlier copy
+  /// where the core has one.
+  void sawDamage(Answer answer) {
+    damaged = answer.body['notWhole'] == true;
+    earlierCopy = damaged && answer.body['previous'] == true
+        ? answer.body['previousAt'] as num?
+        : null;
   }
 
   /// "Open the copy from" its date: the core makes that copy the vault,
@@ -737,6 +934,40 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   /// Restoring a backup ([RestoreScreen]), where the app has local vaults.
   VoidCallback? get restore => widget.menu?.onRestore;
 
+  Widget secretField({
+    required Key key,
+    required TextEditingController controller,
+    required FocusNode focus,
+    required String label,
+    required VoidCallback onSubmitted,
+  }) => SecretCopy(
+    child: TextField(
+      key: key,
+      controller: controller,
+      focusNode: focus,
+      obscureText: hidden,
+      contextMenuBuilder: SecretCopy.menu,
+      autofocus: !isPhone,
+      enabled: !working,
+      enableSuggestions: false,
+      autocorrect: false,
+      enableIMEPersonalizedLearning: false,
+      onSubmitted: (_) => onSubmitted(),
+      decoration: InputDecoration(
+        labelText: label,
+        errorText: error,
+        errorMaxLines: 4,
+        suffixIcon: IconButton(
+          tooltip: hidden ? 'Show' : 'Hide',
+          icon: Icon(
+            hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+          ),
+          onPressed: () => setState(() => hidden = !hidden),
+        ),
+      ),
+    ),
+  );
+
   /// Its earlier copy is offered: the core has one. Read-only or not: it
   /// puts back an earlier save, which isn't a change to the vault.
   bool get offersCopy => earlierCopy != null;
@@ -745,36 +976,70 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   Widget build(BuildContext context) => Centered(
     children: [
       heading(context, 'Unlock ${widget.name}', onThisDeviceOnly),
-      SecretCopy(
-        child: TextField(
-          key: const ValueKey('local-unlock-password'),
-          controller: password,
-          obscureText: hidden,
-          contextMenuBuilder: SecretCopy.menu,
-          autofocus: !isPhone,
-          enabled: !working,
-          enableSuggestions: false,
-          autocorrect: false,
-          enableIMEPersonalizedLearning: false,
-          onSubmitted: (_) => unlock(),
-          decoration: InputDecoration(
-            labelText: 'Master password',
-            errorText: error,
-            errorMaxLines: 4,
-            suffixIcon: IconButton(
-              tooltip: hidden ? 'Show' : 'Hide',
-              icon: Icon(
-                hidden
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-              ),
-              onPressed: () => setState(() => hidden = !hidden),
-            ),
+      if (checking)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Text(
+            rememberedWords,
+            key: const ValueKey('local-remembered'),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: context.colors.muted, fontSize: 14),
           ),
         ),
-      ),
+      if (usingPin && !checking)
+        secretField(
+          key: const ValueKey('local-unlock-pin'),
+          controller: pin,
+          focus: pinFocus,
+          label: 'PIN',
+          onSubmitted: unlockWithPin,
+        )
+      else
+        secretField(
+          key: const ValueKey('local-unlock-password'),
+          controller: password,
+          focus: passwordFocus,
+          label: 'Master password',
+          onSubmitted: unlock,
+        ),
       const SizedBox(height: 16),
-      WorkingButton(label: 'Unlock', working: working, onPressed: unlock),
+      WorkingButton(
+        label: 'Unlock',
+        working: working,
+        onPressed: usingPin && !checking ? unlockWithPin : unlock,
+      ),
+      if (checking)
+        TextButton(
+          key: const ValueKey('local-remembered-not-now'),
+          onPressed: working ? null : notNow,
+          child: const Text('Not now'),
+        )
+      else ...[
+        if (pinOn)
+          TextButton(
+            key: const ValueKey('local-pin-or-password'),
+            onPressed: working ? null : () => usePin(!usingPin),
+            child: Text(
+              usingPin
+                  ? 'Use your master password instead'
+                  : 'Use your PIN instead',
+            ),
+          ),
+        if (method != null) ...[
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            key: const ValueKey('local-unlock-biometric'),
+            style: OutlinedButton.styleFrom(minimumSize: const Size(64, 48)),
+            onPressed: working ? null : unlockWithBiometric,
+            icon: Icon(
+              method!.toLowerCase().contains('face')
+                  ? Icons.face_unlock_outlined
+                  : Icons.fingerprint_rounded,
+            ),
+            label: Text('Unlock with $method'),
+          ),
+        ],
+      ],
       if (widget.readOnlyWords case final words?) ...[
         const SizedBox(height: 14),
         Text(
@@ -1713,6 +1978,15 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
   String? done;
   String? backupNote;
 
+  /// What a new master password turned off (piece 8), offered again: the
+  /// PIN's status before ([pinWas], for its sheet), and biometrics' name
+  /// where they were on ([methodWas]). What turning one on again said.
+  Map<String, dynamic>? pinWas;
+  String? methodWas;
+  bool pinAgain = false;
+  bool biometricAgain = false;
+  String? againNote;
+
   @override
   void dispose() {
     for (final field in [current, password, again]) {
@@ -1769,6 +2043,9 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
       working = true;
       currentError = error = null;
     });
+    // What's on now: a new master password turns both off.
+    final pinNow = await Core.pinStatus(widget.id);
+    final biometricNow = await Core.biometricStatus(widget.id);
     final answer = await whileBusy(
       () => Core.localNewPassword(widget.id, now, typed),
     );
@@ -1791,6 +2068,10 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
     again.clear();
     final old = (answer.body['oldCopies'] as num? ?? 0).toInt();
     setState(() {
+      if (pinNow['status'] == 'on') pinWas = pinNow;
+      if (biometricNow['status'] == 'setUp') {
+        methodWas = biometricNow['method'] as String?;
+      }
       working = false;
       done = answer.ok
           ? [
@@ -1815,6 +2096,48 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
     });
   }
 
+  /// What the new master password turned off, in one sentence.
+  String? get turnedOff {
+    final off = [
+      if (pinWas != null) 'a PIN',
+      ?methodWas,
+    ];
+    if (off.isEmpty) return null;
+    final what = off.length == 1 ? off.single : '${off[0]} and with ${off[1]}';
+    final it = off.length == 1 ? 'it' : 'they';
+    return 'Unlocking with $what is off now, since $it opened the old master password.';
+  }
+
+  /// "Set a PIN" again: its sheet, with the new master password.
+  Future<void> setPinAgain() async {
+    final status = pinWas;
+    if (status == null) return;
+    final set = await setUpPin(context, status);
+    if (!mounted) return;
+    setState(() {
+      pinAgain = set;
+      if (set) againNote = 'Unlocking with a PIN is on.';
+    });
+  }
+
+  /// "Turn on" biometrics again: the device asks first.
+  Future<void> biometricOnAgain() async {
+    final method = methodWas;
+    if (method == null) return;
+    setState(() => working = true);
+    final answer = await turnOnBiometric();
+    if (!mounted) return;
+    setState(() {
+      working = false;
+      biometricAgain = answer.ok && answer.body['on'] == true;
+      againNote = biometricAgain
+          ? 'Unlocking with $method is on.'
+          : answer.ok
+          ? 'It wasn\'t turned on: $method was canceled.'
+          : answer.error;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final muted = TextStyle(color: context.colors.muted, height: 1.35);
@@ -1834,10 +2157,31 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
                 const SizedBox(height: 8),
                 Text(note, key: const ValueKey('new-password-backup'), style: muted),
               ],
+              // What it turned off, offered again (piece 8).
+              if (turnedOff case final off?) ...[
+                const SizedBox(height: 8),
+                Text(off, key: const ValueKey('new-password-turned-off'), style: muted),
+              ],
+              if (againNote case final note?) ...[
+                const SizedBox(height: 8),
+                Text(note, key: const ValueKey('new-password-again-note'), style: muted),
+              ],
             ],
           ),
         ),
         actions: [
+          if (pinWas != null && !pinAgain)
+            TextButton(
+              key: const ValueKey('new-password-pin-again'),
+              onPressed: working ? null : setPinAgain,
+              child: const Text('Set a PIN'),
+            ),
+          if (methodWas case final method? when !biometricAgain)
+            TextButton(
+              key: const ValueKey('new-password-biometric-again'),
+              onPressed: working ? null : biometricOnAgain,
+              child: Text('Turn on $method'),
+            ),
           TextButton(
             key: const ValueKey('new-password-save-backup'),
             onPressed: working ? null : backUp,

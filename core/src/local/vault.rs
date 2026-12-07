@@ -67,9 +67,11 @@ mod backups;
 mod choices;
 mod export;
 mod marks;
+mod unlock;
 mod values;
 
 pub use backups::{BackedUp, Here};
+pub use unlock::{A_PIN, SERVER};
 
 /// How many times a change is made again on another process's save before
 /// it gives up: each try takes the lock again.
@@ -99,6 +101,18 @@ pub struct LocalVault {
     /// until the app says the picker kept it (backups.rs). Not a secret,
     /// so locking keeps it.
     to_hand_on: Option<u64>,
+    /// A PIN opened it, until it locks or opens another way (unlock.rs):
+    /// biometrics can't be turned on then.
+    opened_with_pin: bool,
+    /// The SHA-256 of a biometric key the vault's header didn't take, in
+    /// this run, until the vault next opens: only to tell, once the master
+    /// password opens it, whether that key was an old one. Wiped when it's
+    /// let go of, and never on the disk.
+    failed_key: Option<Zeroizing<[u8; 32]>>,
+    /// The biometric key is out of date (another user key than the master
+    /// password opened, or a new master password), for `Accounts` to
+    /// remove where it's kept (`take_stale_biometric`).
+    stale_biometric: bool,
 }
 
 /// What's in memory while it's unlocked, all of it dropped (and wiped) when
@@ -228,6 +242,14 @@ pub enum LocalError {
     /// Deleting a vault without its master password needs its name and the
     /// word "delete" typed, and they weren't.
     DeleteNotConfirmed,
+    /// A PIN's or a biometric key (`with`: "a PIN", "Windows Hello", ...)
+    /// that the vault's header doesn't take, or a PIN made for another
+    /// `key` or vault id than the file says: the master password tells an
+    /// old key from a changed file (unlock.rs). Nothing was counted or
+    /// removed.
+    UseMasterPassword {
+        with: &'static str,
+    },
     /// An earlier copy was asked for, but its `vault` is whole now: nothing
     /// changed.
     NotDamaged,
@@ -340,6 +362,9 @@ impl LocalVault {
         let kept = local.make(&keys, &body)?;
         let mut vault = LocalVault::locked(local, kept.id().clone());
         vault.opened(kept, body);
+        // "Checking it's remembered" counts from now (piece 8). If it can't
+        // be written, it starts at the next master password unlock.
+        let _ = vault.start_remembered(SystemTime::now());
         Ok(vault)
     }
 
@@ -359,6 +384,9 @@ impl LocalVault {
             autolock: AutoLock::new(Instant::now(), SystemTime::now()),
             typed: None,
             to_hand_on: None,
+            opened_with_pin: false,
+            failed_key: None,
+            stale_biometric: false,
         }
     }
 
@@ -399,7 +427,11 @@ impl LocalVault {
         let opened = MasterPassword::for_opening(typed).and_then(|password| whole.open(&password));
         match opened {
             Ok((kept, body)) => {
+                // A biometric key that failed in this run, which the master
+                // password now tells from this user key (unlock.rs).
+                let failed = self.failed_key.take();
                 self.opened(kept, body);
+                self.after_master_password(failed);
                 Ok(())
             }
             Err(FileError::WrongPassword { unknown_character }) => {
@@ -477,6 +509,10 @@ impl LocalVault {
             Ok(None) | Err(_) => Vec::new(),
         };
         self.wrong_tries = 0;
+        // Opened by the caller's way: a PIN says so after this (unlock.rs),
+        // and a failed biometric key's hash is let go of.
+        self.opened_with_pin = false;
+        self.failed_key = None;
         // Opening it is using it: its wait to lock starts now.
         self.autolock.used(Instant::now(), SystemTime::now());
         self.open = Some(Open {
@@ -496,6 +532,7 @@ impl LocalVault {
     /// field.
     pub fn lock(&mut self) {
         self.typed = None;
+        self.opened_with_pin = false;
         if self.open.take().is_some() {
             self.grant += 1;
         }
@@ -505,6 +542,12 @@ impl LocalVault {
     #[cfg(test)]
     pub(super) fn user_key(&self) -> Option<&SymmetricKey> {
         Some(self.open.as_ref()?.kept.vault().user_key())
+    }
+
+    /// Whether a failed biometric key's hash is held, for the tests.
+    #[cfg(test)]
+    pub(super) fn failed_key_kept(&self) -> bool {
+        self.failed_key.is_some()
     }
 
     /// Its body's JSON, for the tests.
@@ -598,6 +641,8 @@ impl LocalVault {
                 Ok(left) => {
                     open.moved_on(body);
                     open.old_copies = left.clone();
+                    // The PIN and biometrics opened the old one (unlock.rs).
+                    self.after_new_password();
                     return Ok(left);
                 }
                 Err(KeepError::Newer(newer)) => {
@@ -610,6 +655,8 @@ impl LocalVault {
                 }
                 Err(KeepError::NotConfirmed) => {
                     open.moved_on(body);
+                    // The new one is in use all the same.
+                    self.after_new_password();
                     return Err(LocalError::NotConfirmed { new_password: true });
                 }
                 Err(error) => return Err(error.into()),
@@ -1017,6 +1064,7 @@ impl fmt::Display for LocalError {
             LocalError::Name => write!(f, "A vault's name is at most 40 characters, with no tabs or line breaks."),
             LocalError::ListNotRead => write!(f, "PassBundle can't read its list of the vaults on this device, so it left the list as it is and didn't keep this."),
             LocalError::DeleteNotConfirmed => write!(f, "Type the vault's name and the word delete, as shown, to delete it."),
+            LocalError::UseMasterPassword { with } => write!(f, "Unlocking with {with} doesn't open this vault as it is now. Use your master password."),
             LocalError::NotDamaged => write!(f, "This vault's file isn't damaged now, so PassBundle left it as it is. Open it with its master password."),
             LocalError::Off { why: LocalVaults::NotRead, .. } => write!(f, "PassBundle hasn't read this device's settings yet, so it can't make or change a vault that's only on this device. Close PassBundle and open it again."),
             LocalError::Off { why, existing } => {

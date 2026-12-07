@@ -53,15 +53,23 @@ pub enum Choice {
     /// When the person last said "Not now" to the backup reminder
     /// (backups.rs).
     BackupReminder,
+    /// The vault's PIN (piece 8, vault/unlock.rs): `crate::pin`'s file, the
+    /// record sealed to the device, with its count of wrong tries.
+    Pin,
+    /// When "Checking it's remembered" next asks for the master password
+    /// (piece 8, remembered.rs).
+    Remembered,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 5] = [
+    pub const ALL: [Choice; 7] = [
         Choice::Preferences,
         Choice::Generator,
         Choice::Reminders,
         Choice::Schedule,
         Choice::BackupReminder,
+        Choice::Pin,
+        Choice::Remembered,
     ];
 
     pub fn name(self) -> &'static str {
@@ -71,6 +79,8 @@ impl Choice {
             Choice::Reminders => "reminders.json",
             Choice::Schedule => "schedule.json",
             Choice::BackupReminder => "backup-reminder.json",
+            Choice::Pin => "pin.json",
+            Choice::Remembered => "remembered.json",
         }
     }
 
@@ -556,6 +566,17 @@ impl Local {
             let _ = folder.remove(&partial);
         }
         written
+    }
+
+    /// Deletes one of a vault's choice files, under the vault's lock: a
+    /// plain file, or nothing if none is there. A link or anything but a
+    /// plain file at its name stops it, and is left.
+    pub fn remove_choice(&self, id: &FolderId, choice: Choice) -> Result<(), KeepError> {
+        let folder = self.vault_folder(id, false)?;
+        may_take_lock()?;
+        let _lock = folder.lock(LOCK, self.wait)?.ok_or(KeepError::Busy)?;
+        folder.remove(choice.name())?;
+        Ok(())
     }
 
     /// Deletes a vault's folder and everything in it: "Delete this vault".

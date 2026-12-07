@@ -6,10 +6,12 @@
 // modes, the core's C functions as the app finds them, and, where this Mac
 // has a Secure Enclave, the real one: a key it keeps seals and opens a user
 // key, one that needs Touch ID won't open it without, and a PIN's record
-// sealed through the core opens only as its own account's. Never shows a
-// prompt, and never reads or writes a keychain.
+// sealed through the core opens only as its own account's. A vault on this
+// device's (piece 8): named by this device's id for it, never the vault id
+// in its file, beside an account's. Never shows a prompt, and never reads or
+// writes a keychain.
 //
-//   touch-id-test <mac-local-v1.json> <pin-unlock-v1.json> [<the core, built with its ffi feature>]
+//   touch-id-test <mac-local-v1.json> <pin-unlock-v1.json> <local-vault-v1.json> [<the core, built with its ffi feature>]
 import CryptoKit
 import Foundation
 import LocalAuthentication
@@ -39,13 +41,14 @@ func vectors(_ path: String, _ name: String) -> [String: Any]? {
   (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: path))) as? [String: Any])?[name]
     as? [String: Any]
 }
-guard arguments.count >= 3, let v = vectors(arguments[1], "touchId"),
-  let pinVectors = vectors(arguments[2], "macDeviceSeal")
+guard arguments.count >= 4, let v = vectors(arguments[1], "touchId"),
+  let pinVectors = vectors(arguments[2], "macDeviceSeal"),
+  let localVectors = vectors(arguments[3], "pin")
 else {
-  print("touch-id-test <mac-local-v1.json> <pin-unlock-v1.json> [<core library>]")
+  print("touch-id-test <mac-local-v1.json> <pin-unlock-v1.json> <local-vault-v1.json> [<core library>]")
   exit(2)
 }
-let coreLibrary = arguments.count >= 4 ? arguments[3] : nil
+let coreLibrary = arguments.count >= 5 ? arguments[4] : nil
 func bytes(_ name: String) -> Data { Data(base64Encoded: v[name] as! String)! }
 func text(_ name: String) -> String { v[name] as! String }
 func pinBytes(_ name: String) -> Data { Data(base64Encoded: pinVectors[name] as! String)! }
@@ -299,6 +302,84 @@ do {
   expect(false, "the account's file: \(error)")
 }
 
+// A vault on this device (piece 8): its Touch ID file and its PIN's seal
+// are named by this device's id for the vault (the vectors' `account`, its
+// folder's 32 hex digits), never the vault id in its file (`userId`), which
+// names nothing. Beside an account's, each opens only as its own, and
+// removing one leaves the other.
+do {
+  let local = localVectors["account"] as! String
+  let fileVaultId = localVectors["userId"] as! String
+  let account = text("account")
+  expect(TouchIDFiles.isAccount(local), "a vault's id here names a file, as an account's does")
+  expect(!TouchIDFiles.isAccount(fileVaultId), "the vault id in its file names none")
+  expect(local != account, "the vault's id and the account's are each their own")
+  let enclave = P256.KeyAgreement.PrivateKey()
+  let agree = { (other: P256.KeyAgreement.PublicKey) in try enclave.sharedSecretFromKeyAgreement(with: other) }
+  let vaultKey = Data((0..<64).map { UInt8($0) })
+  let accountKey = bytes("userKey")
+  let ours = try seal(vaultKey, to: enclave.publicKey, account: local)
+  let theirs = try seal(accountKey, to: enclave.publicKey, account: account)
+  let opened = try TouchIDSeal.open(
+    ours.sealed, ephemeral: ours.ephemeral, enclave: enclave.publicKey, account: local, agree: agree)
+  expect(opened.withBytes { Data($0) } == vaultKey, "a vault's Touch ID seal opens as its own id")
+  expect(
+    throwsError {
+      _ = try TouchIDSeal.open(
+        ours.sealed, ephemeral: ours.ephemeral, enclave: enclave.publicKey, account: account, agree: agree)
+    }, "but not as an account's")
+  expect(
+    throwsError {
+      _ = try TouchIDSeal.open(
+        theirs.sealed, ephemeral: theirs.ephemeral, enclave: enclave.publicKey, account: local, agree: agree)
+    }, "and an account's doesn't open as the vault's")
+  // Its PIN's record, sealed under the PIN's own label for its id.
+  let record = Data((localVectors["record"] as! String).utf8)
+  let pinSeal = try record.withUnsafeBytes {
+    try TouchIDSeal.seal($0, to: enclave.publicKey, account: local, info: DeviceSeal.info)
+  }
+  let pinOpened = try TouchIDSeal.open(
+    pinSeal.sealed, ephemeral: pinSeal.ephemeral, enclave: enclave.publicKey, account: local,
+    info: DeviceSeal.info, agree: agree)
+  expect(pinOpened.withBytes { Data($0) } == record, "a vault's PIN record, sealed for its id, opens as it")
+  for other in [account, fileVaultId] {
+    expect(
+      throwsError {
+        _ = try TouchIDSeal.open(
+          pinSeal.sealed, ephemeral: pinSeal.ephemeral, enclave: enclave.publicKey, account: other,
+          info: DeviceSeal.info, agree: agree)
+      }, "and not as \"\(other)\"")
+  }
+  expect(
+    throwsError { _ = try DeviceSeal.open(Data("{}".utf8), account: fileVaultId) },
+    "the app's seal takes nothing for the vault id in its file")
+  // The two files side by side, each read back as its own; one removed
+  // leaves the other.
+  let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("pb-touch-id-\(UUID().uuidString)/touch-id", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }
+  let files = TouchIDFiles(folder: folder)
+  let vaultRecord = TouchIDRecord(
+    enclaveKey: Data([1]), ephemeralPublicKey: ours.ephemeral, sealed: ours.sealed, fingerprints: Data([9]))
+  let accountRecord = TouchIDRecord(
+    enclaveKey: Data([2]), ephemeralPublicKey: theirs.ephemeral, sealed: theirs.sealed, fingerprints: Data([9]))
+  try files.write(vaultRecord, local)
+  try files.write(accountRecord, account)
+  expect(throwsError { try files.write(vaultRecord, fileVaultId) }, "nothing is written by the vault id in its file")
+  expect(
+    Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+      == ["\(local).json", "\(account).json"],
+    "a vault's file is named by its id here, beside an account's")
+  expect(files.read(local) == vaultRecord && files.read(account) == accountRecord, "each reads back as its own")
+  files.remove(local)
+  expect(files.read(local) == nil && files.read(account) == accountRecord, "removing the vault's leaves the account's")
+  try files.write(vaultRecord, local)
+  files.remove(account)
+  expect(files.read(account) == nil && files.read(local) == vaultRecord, "and the other way round")
+} catch {
+  expect(false, "a vault on this device's seals and file: \(error)")
+}
+
 // The core's C functions, as the app finds them in the core it loaded.
 var loadedCore: LoadedCore?
 if let coreLibrary {
@@ -311,6 +392,10 @@ if let coreLibrary {
     expect(core.withUserKey(account, { _ in true }) == nil, "no user key for an account that isn't open")
     expect(!core.give(account, key: secret(bytes("userKey")), forApproval: false).isEmpty, "a key for an account that isn't here isn't taken")
     expect(!core.give(account, key: secret(bytes("userKey")), forApproval: true).isEmpty, "nor is one to approve with")
+    // A vault on this device that isn't here, or isn't open: none (piece 8).
+    let local = localVectors["account"] as! String
+    expect(core.withUserKey(local, { _ in true }) == nil, "no user key for a vault on this device that isn't open")
+    expect(!core.give(local, key: secret(bytes("userKey")), forApproval: false).isEmpty, "nor is a key taken for one that isn't here")
   } else {
     expect(false, "the app finds the core's functions for Touch ID and the PIN's seal")
   }

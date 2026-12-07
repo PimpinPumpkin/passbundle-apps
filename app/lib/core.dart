@@ -77,6 +77,20 @@ typedef _TwoBytesNative = Pointer<Utf8> Function(
   Pointer<Uint8>,
   UintPtr,
 );
+// A local vault's PIN (pb_local_pin_set): its id, its master password as
+// bytes and a length, then the PIN as text, as an account's.
+typedef _StrBytesStrNative = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  UintPtr,
+  Pointer<Utf8>,
+);
+typedef _StrBytesStr = Pointer<Utf8> Function(
+  Pointer<Utf8>,
+  Pointer<Uint8>,
+  int,
+  Pointer<Utf8>,
+);
 typedef _StrTwoBytesNative = Pointer<Utf8> Function(
   Pointer<Utf8>,
   Pointer<Uint8>,
@@ -298,6 +312,14 @@ class Core {
   );
   late final _localNewPassword = _lib
       .lookupFunction<_StrTwoBytesNative, _StrTwoBytes>('pb_local_new_password');
+  late final _localPinSet = _lib
+      .lookupFunction<_StrBytesStrNative, _StrBytesStr>('pb_local_pin_set');
+  late final _localRemembered = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_remembered',
+  );
+  late final _localRememberedNotNow = _lib.lookupFunction<_Str1, _Str1>(
+    'pb_local_remembered_not_now',
+  );
   late final _testManaged = _lib.lookupFunction<_Str1, _Str1>(
     'pb_test_managed',
   );
@@ -877,6 +899,20 @@ class Core {
   /// "Not now" to the local vault [id]'s backup reminder: it waits a week.
   Answer localBackupNotNow(String id) => Answer(
     _with([id], (p) => _answer(_localBackupNotNow(p[0])))
+        as Map<String, dynamic>,
+  );
+
+  /// Whether "Checking it's remembered" asks for the local vault [id]'s
+  /// master password now (DESIGN.md in the meta repo, "PIN and biometrics
+  /// (piece 8)"): `{ok, due}`. The lock screen asks only where it would
+  /// offer a PIN or biometrics.
+  Map<String, dynamic> localRemembered(String id) =>
+      _with([id], (p) => _answer(_localRemembered(p[0])))
+          as Map<String, dynamic>;
+
+  /// "Not now" to it: it asks again in a day.
+  Answer localRememberedNotNow(String id) => Answer(
+    _with([id], (p) => _answer(_localRememberedNotNow(p[0])))
         as Map<String, dynamic>,
   );
 
@@ -1598,9 +1634,21 @@ class Core {
 
   /// Sets the account's PIN, while it's unlocked: the core checks the
   /// master password first, as unlocking does. Both are wiped once the core
-  /// has them.
+  /// has them. A local vault's master password goes as bytes
+  /// (`pb_local_pin_set`); its PIN as text, as an account's.
   static Future<Answer> setPin(String masterPassword, String pin) async {
     await _giveDeviceSeal();
+    if (isLocal()) {
+      return _background(
+        (c, a) => c._with(
+          [a, pin],
+          (p) => c._withBytes(
+            [masterPassword],
+            (b) => c._answer(c._localPinSet(p[0], b[0].$1, b[0].$2, p[1])),
+          ),
+        ),
+      );
+    }
     return _background(
       (c, a) => c._with([
         a,
