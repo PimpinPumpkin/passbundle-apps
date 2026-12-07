@@ -2007,7 +2007,7 @@ class _NewPasswordDialogState extends State<_NewPasswordDialog> {
   String? get turnedOff {
     final off = [
       if (pinWas != null) 'a PIN',
-      if (methodWas case final method?) method,
+      ?methodWas,
     ];
     if (off.isEmpty || const String.fromEnvironment('PB_MUTATION') == 'D8') return null;
     final what = off.length == 1 ? off.single : '${off[0]} and with ${off[1]}';

@@ -436,6 +436,8 @@ void main() {
       await tester.pumpAndSettle();
       await tryPassword(tester, composed);
       await pumpUntil(tester, find.text(offer));
+      // Once the sheet has slid up.
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Not now'));
       await tester.pumpAndSettle();
       expect(phone.enrolled, 0);
@@ -527,10 +529,15 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(
-        (await tester.runAsync(Core.biometricStatus))!['status'],
-        'notSetUp',
-      );
+      // On a Mac the core removes it where the Mac app keeps it, with its
+      // own Touch ID (its Swift, which these tests don't have): the agent is
+      // only a computer's stand-in there, and keeps it.
+      if (!Platform.isMacOS) {
+        expect(
+          (await tester.runAsync(Core.biometricStatus))!['status'],
+          'notSetUp',
+        );
+      }
       answer('yes');
       await tester.tap(
         find.byKey(const ValueKey('new-password-biometric-again')),
