@@ -503,13 +503,15 @@ static void platform_call_cb(FlMethodChannel* channel, FlMethodCall* call,
     gtk_native_dialog_show(GTK_NATIVE_DIALOG(dialog));
     return;
   }
-  // Where to save an export, or a local vault's backup ("backup"),
-  // suggesting its name; the chooser asks before replacing a file that's
-  // there.
+  // Where to save an export, a local vault's backup ("backup"), or the
+  // sheet to fill in by hand ("sheet"), suggesting its name; the chooser
+  // asks before replacing a file that's there.
   if (g_strcmp0(fl_method_call_get_name(call), "saveFile") == 0) {
     FlValue* name = argument(call, "name");
     GtkFileChooserNative* dialog = gtk_file_chooser_native_new(
-        flag(call, "backup") ? "Save a backup" : "Save your export",
+        flag(call, "backup")  ? "Save a backup"
+        : flag(call, "sheet") ? "Save the sheet"
+                              : "Save your export",
         self->window, GTK_FILE_CHOOSER_ACTION_SAVE, "Save", "Cancel");
     gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
     gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(dialog), TRUE);

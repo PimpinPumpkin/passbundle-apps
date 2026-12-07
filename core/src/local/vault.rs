@@ -430,11 +430,13 @@ impl LocalVault {
     /// damaged file is kept as `damaged-<n>`, and the vault then opens with
     /// that copy's master password as usual. Only the newest whole one, as
     /// opening offered it, found again under the vault's lock, and never
-    /// while `vault` is whole. It changes the vault, so it's refused first
-    /// while this device doesn't allow local vaults. Gives the copy (its
-    /// date) and the name the damaged file was kept under.
+    /// while `vault` is whole. It puts back an earlier save of the same
+    /// vault so that it opens, and changes nothing in it, so it works where
+    /// this device doesn't allow local vaults too (DESIGN.md in the meta
+    /// repo, "The managed setting (piece 6)": a damaged vault is never left
+    /// with only deleting it). Gives the copy (its date) and the name the
+    /// damaged file was kept under.
     pub fn use_previous(&mut self) -> Result<(Previous, Option<String>), LocalError> {
-        may_change(true)?;
         match self.local.use_newest_previous(&self.id)? {
             PutBack::Done { previous, damaged } => Ok((previous, damaged)),
             PutBack::Whole => Err(LocalError::NotDamaged),

@@ -188,13 +188,15 @@ void PickFile(HWND owner,
   }));
 }
 
-// Asks where to save an export (app/lib/transfer.dart), or a local vault's
-// backup (`backup`; app/lib/local_vault.dart), suggesting `name`, with
-// Windows' own dialog, which asks before replacing a file that's there: its
-// path, or null when the person gave up. The core writes the file itself.
+// Asks where to save an export (app/lib/transfer.dart), a local vault's
+// backup (`backup`), or the sheet to fill in by hand (`sheet`; both
+// app/lib/local_vault.dart), suggesting `name`, with Windows' own dialog,
+// which asks before replacing a file that's there: its path, or null when
+// the person gave up. The core writes the file itself, or the app the sheet.
 void SaveFile(HWND owner,
               const std::string& name,
               bool backup,
+              bool sheet,
               flutter::MethodResult<EncodableValue>& result) {
   IFileSaveDialog* dialog = nullptr;
   if (FAILED(::CoCreateInstance(CLSID_FileSaveDialog, nullptr,
@@ -207,7 +209,9 @@ void SaveFile(HWND owner,
   dialog->GetOptions(&options);
   dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT |
                      FOS_PATHMUSTEXIST);
-  dialog->SetTitle(backup ? L"Save a backup" : L"Save your export");
+  dialog->SetTitle(backup  ? L"Save a backup"
+                   : sheet ? L"Save the sheet"
+                           : L"Save your export");
   dialog->SetOkButtonLabel(L"Save");
   const std::wstring wide_name = Utf16FromUtf8(name);
   if (!wide_name.empty()) {
@@ -313,7 +317,8 @@ bool FlutterWindow::OnCreate() {
               }
             }
           }
-          SaveFile(GetHandle(), name, FlagAt(arguments, "backup"), *result);
+          SaveFile(GetHandle(), name, FlagAt(arguments, "backup"),
+                   FlagAt(arguments, "sheet"), *result);
         } else {
           result->NotImplemented();
         }

@@ -13,12 +13,13 @@
 // item asking where; and a vault that doesn't open offering a restore. Then
 // what followed piece 7: a vault restored as its own listed by its backup's
 // name; a vault that doesn't open offering its newest earlier copy by its
-// date, none where no copy is whole, and refused where local vaults aren't
-// allowed; the reminder's words for a vault changed since an old backup; a
-// backup whose time couldn't be noted; a new master password the disk didn't
-// confirm (the core's test hook); and a computer's dialogs told they're for
-// a backup. Every password crosses as bytes, typed composed in one place and
-// decomposed in the other, and the network recorder records nothing.
+// date, none where no copy is whole, and still offered where local vaults
+// aren't allowed; the reminder's words for a vault changed since an old
+// backup; a backup whose time couldn't be noted; a new master password the
+// disk didn't confirm (the core's test hook); and a computer's dialogs told
+// they're for a backup or the sheet. Every password crosses as bytes, typed
+// composed in one place and decomposed in the other, and the network
+// recorder records nothing.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -68,8 +69,6 @@ const earlierCopyWords =
     'This vault\'s file is damaged or missing. PassBundle can open its newest earlier copy instead.';
 const noEarlierCopy =
     'This vault\'s file is damaged or missing, and there\'s no earlier copy of it here. Restore a backup of it.';
-const offHere =
-    'Vaults that are only on this device are turned off here by an administrator, so this one can\'t be changed. You can still open it, back it up, export it, or delete it.';
 const notNoted =
     'PassBundle couldn\'t note when it was made, so Settings won\'t show it.';
 const newPasswordNotConfirmed =
@@ -1166,40 +1165,38 @@ void main() {
   );
 
   testWidgets(
-    'where local vaults aren\'t allowed, choosing the earlier copy is refused in the core\'s words with nothing changed, and then none is offered',
+    'where local vaults aren\'t allowed, a read-only vault that doesn\'t open still offers its earlier copy and puts it back, and restoring a backup isn\'t offered',
     (tester) async {
       wide(tester);
       final dir = openEmpty();
       recordNetwork();
-      // One with an earlier copy, offered while it's allowed; turned off
-      // as it's chosen: the core's words, and nothing changed.
       final home = await vaultWith(tester, items: ['Mail', 'Bank']);
       Core().lock(home);
       final folder = '$dir/local/$home';
       final damaged = damage('$folder/vault');
-      final before = Directory(folder).listSync().map((e) => e.path).toSet();
-      await tester.pumpWidget(const PassBundleApp());
-      await pumpUntil(tester, find.text('Unlock Home'));
-      await tryToUnlock(tester, composed);
-      await pumpUntil(tester, find.byKey(const ValueKey('local-earlier-copy')));
+      final copyBytes = File('$folder/previous-1').readAsBytesSync();
       Core().testManaged({'LocalVaults': 'off'});
-      await tester.tap(find.byKey(const ValueKey('local-earlier-copy')));
-      await pumpUntil(tester, find.text(offHere));
-      expect(File('$folder/vault').readAsBytesSync(), damaged);
-      expect(
-        Directory(folder).listSync().map((e) => e.path).toSet(),
-        before,
-      );
-      // Opened again while it's off: the words for a vault that's here, and
-      // no copy offered.
-      await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(const PassBundleApp());
       await pumpUntil(tester, find.text('Unlock Home'));
+      expect(find.byKey(const ValueKey('read-only-words')), findsOneWidget);
       await tryToUnlock(tester, composed);
       await pumpUntil(tester, find.text(earlierCopyWords));
-      expect(find.byKey(const ValueKey('read-only-words')), findsOneWidget);
-      expect(find.byKey(const ValueKey('local-earlier-copy')), findsNothing);
-      expect(File('$folder/damaged-1').existsSync(), isFalse);
+      // The copy, since putting back an earlier save changes nothing in the
+      // vault; no restore, which would.
+      expect(find.byKey(const ValueKey('local-earlier-copy')), findsOneWidget);
+      expect(find.byKey(const ValueKey('local-restore')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('local-earlier-copy')));
+      await pumpUntil(
+        tester,
+        find.byKey(const ValueKey('local-earlier-copy-note')),
+      );
+      expect(File('$folder/vault').readAsBytesSync(), copyBytes);
+      expect(File('$folder/damaged-1').readAsBytesSync(), damaged);
+      // It opens, read-only.
+      await tryToUnlock(tester, decomposed);
+      await pumpUntil(tester, find.byType(VaultScreen));
+      expect(names(), ['Mail']);
+      expect(find.byKey(const ValueKey('read-only')), findsOneWidget);
       expect(recorded(), isEmpty);
     },
   );
@@ -1378,6 +1375,28 @@ void main() {
       expect(save['backup'], isTrue);
       expect(save['name'], startsWith('Home backup '));
       expect(File('$out/Chosen.pbvault').readAsBytesSync(), vaultFile(dir, id));
+      expect(recorded(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'a computer\'s save dialog for the sheet is told it\'s for the sheet, not an export',
+    (tester) async {
+      wide(tester);
+      openEmpty();
+      recordNetwork();
+      await vaultWith(tester);
+      final out = Directory.systemTemp.createTempSync('pb-sheet-').path;
+      final asked = dialogsStoodIn(tester, saveTo: '$out/Chosen.pdf');
+      await tester.pumpWidget(const PassBundleApp());
+      await pumpUntil(tester, find.byType(VaultScreen));
+      await tester.tap(await menuEntry(tester, 'Save the sheet'));
+      await pumpUntil(tester, find.text('Saved the sheet to Chosen.pdf.'));
+      final save = Map<String, dynamic>.from(
+        asked.singleWhere((c) => c.method == 'saveFile').arguments as Map,
+      );
+      expect(save, {'name': 'PassBundle sheet.pdf', 'sheet': true});
+      expect(File('$out/Chosen.pdf').existsSync(), isTrue);
       expect(recorded(), isEmpty);
     },
   );

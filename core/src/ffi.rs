@@ -6217,8 +6217,8 @@ pub unsafe extern "C" fn pb_local_open(
 /// whole. `{ok, at, keptAs}`: the copy's date (milliseconds since 1970) and
 /// the name the damaged file was kept under (null when there was no file);
 /// the vault then opens with that copy's master password (`pb_local_open`).
-/// Refused while this device doesn't allow local vaults (`off`), since it
-/// changes the vault.
+/// It works where this device doesn't allow local vaults too: it puts back
+/// an earlier save, as opening one would.
 ///
 /// # Safety
 /// `id` is null or a NUL-terminated UTF-8 string, for the call.

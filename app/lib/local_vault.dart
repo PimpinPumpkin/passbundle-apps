@@ -612,7 +612,8 @@ Future<String?> saveSheet() async {
       await File(path).writeAsBytes(bytes, flush: true);
       return await Core.handOnFile(path, name) ? 'Saved the sheet.' : null;
     }
-    final path = debugSheetPath ?? await Core.chooseSaveLocation(name);
+    final path =
+        debugSheetPath ?? await Core.chooseSaveLocation(name, sheet: true);
     if (path == null) return null;
     await File(path).writeAsBytes(bytes, flush: true);
     return 'Saved the sheet to ${path.split(RegExp(r'[/\\]')).last}.';
@@ -633,7 +634,10 @@ Future<String?> saveSheet() async {
 /// newest earlier copy that's whole, by its date, where the core has one
 /// (`previous`, `previousAt`): "Open the copy from" its date puts it back
 /// ([Core.localUsePrevious]), and it then opens with its master password.
-/// Where that isn't allowed, why, and neither is offered.
+/// Where local vaults aren't allowed, restoring a backup isn't offered, and
+/// why is said; the earlier copy still is, since putting back an earlier
+/// save changes nothing in the vault (DESIGN.md in the meta repo, "The
+/// managed setting (piece 6)").
 class LocalUnlockScreen extends StatefulWidget {
   const LocalUnlockScreen({
     super.key,
@@ -733,9 +737,9 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
   /// Restoring a backup ([RestoreScreen]), where the app has local vaults.
   VoidCallback? get restore => widget.menu?.onRestore;
 
-  /// Its earlier copy is offered: the core has one, and this device allows
-  /// changing the vault now.
-  bool get offersCopy => earlierCopy != null && widget.readOnlyWords == null;
+  /// Its earlier copy is offered: the core has one. Read-only or not: it
+  /// puts back an earlier save, which isn't a change to the vault.
+  bool get offersCopy => earlierCopy != null;
 
   @override
   Widget build(BuildContext context) => Centered(
@@ -780,20 +784,9 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
           style: TextStyle(color: context.colors.muted, fontSize: 13),
         ),
       ],
-      // A vault that doesn't open: restoring a backup where it's allowed,
-      // else why not (once: a read-only vault's words above say it).
-      if (damaged && notAllowed != null && widget.readOnlyWords == null)
-        Padding(
-          padding: const EdgeInsets.only(top: 14),
-          child: Text(
-            notAllowed ?? '',
-            key: const ValueKey('local-restore-off'),
-            textAlign: TextAlign.center,
-            style: TextStyle(color: context.colors.muted, fontSize: 13),
-          ),
-        )
-      else if (damaged &&
-          (offersCopy || (notAllowed == null && restore != null)))
+      // A vault that doesn't open: its earlier copy, where the core has
+      // one, and restoring a backup where it's allowed.
+      if (damaged && (offersCopy || (notAllowed == null && restore != null)))
         Padding(
           padding: const EdgeInsets.only(top: 10),
           child: Wrap(
@@ -814,6 +807,18 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
                   child: const Text('Restore a backup'),
                 ),
             ],
+          ),
+        ),
+      // Restoring isn't allowed here: why (once: a read-only vault's words
+      // above say it).
+      if (damaged && notAllowed != null && widget.readOnlyWords == null)
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: Text(
+            notAllowed ?? '',
+            key: const ValueKey('local-restore-off'),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: context.colors.muted, fontSize: 13),
           ),
         ),
       if (putBack case final said?)

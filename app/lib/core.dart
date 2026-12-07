@@ -2345,13 +2345,15 @@ class Core {
   /// Mac's NSSavePanel, Windows' common file dialog, GTK's on Linux),
   /// suggesting [name]: its path, or null when the person gave up. The
   /// dialog says it's for an export, or with [backup], a local vault's
-  /// backup.
+  /// backup, or with [sheet], the sheet to fill in by hand.
   static Future<String?> chooseSaveLocation(
     String name, {
     bool backup = false,
+    bool sheet = false,
   }) => platform.invokeMethod<String>('saveFile', {
     'name': name,
     if (backup) 'backup': true,
+    if (sheet) 'sheet': true,
   });
 
   /// On a phone, the app's own folder for a file it's about to hand on

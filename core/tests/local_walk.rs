@@ -1617,11 +1617,6 @@ fn with_local_vaults_off_every_change_is_refused_the_rest_works_and_nothing_is_s
                 answer(pb_local_restore(vault.as_ptr())),
             ));
             assert_eq!(answer(pb_local_restore_cancel())["ok"], true);
-            // Putting back an earlier copy changes the vault too.
-            refused.push((
-                "pb_local_use_previous",
-                answer(pb_local_use_previous(vault.as_ptr())),
-            ));
             for (call, answered) in &refused {
                 assert!(off(answered, why), "{call}, {given}: {answered}");
             }
@@ -1743,9 +1738,32 @@ fn with_local_vaults_off_every_change_is_refused_the_rest_works_and_nothing_is_s
             ))["ok"],
             true
         );
-        // Deleting it, while off.
+        // While off, a damaged file's earlier copy is still put back
+        // (piece 6), the damaged file kept, and it opens.
         let _off = Managed::give(json!({ "LocalVaults": "off" }));
         let (password, len) = bytes(COMPOSED);
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        let folder = dir.join("local").join(&id);
+        let mut damaged = std::fs::read(folder.join("vault")).unwrap();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        std::fs::remove_file(folder.join("vault")).unwrap();
+        std::fs::write(folder.join("vault"), &damaged).unwrap();
+        let previous_one = std::fs::read(folder.join("previous-1")).unwrap();
+        let put_back = answer(pb_local_use_previous(vault.as_ptr()));
+        assert_eq!(
+            (put_back["ok"].clone(), put_back["keptAs"].clone()),
+            (json!(true), json!("damaged-1")),
+            "{put_back}"
+        );
+        assert_eq!(std::fs::read(folder.join("vault")).unwrap(), previous_one);
+        assert_eq!(std::fs::read(folder.join("damaged-1")).unwrap(), damaged);
+        assert_eq!(
+            answer(pb_local_open(vault.as_ptr(), password, len))["ok"],
+            true
+        );
+        assert_eq!(answer(pb_lock(vault.as_ptr()))["state"], "locked");
+        // Deleting it, while off.
         assert_eq!(
             answer(pb_local_delete(vault.as_ptr(), password, len))["ok"],
             true

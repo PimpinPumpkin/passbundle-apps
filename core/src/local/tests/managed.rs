@@ -354,21 +354,25 @@ fn every_change_to_a_vault_here_is_refused_and_its_file_stays_as_it_was() {
 }
 
 /// Choosing the earlier copy of a vault that doesn't open puts back an
-/// older save, which changes the vault, so it's refused too, with its
-/// folder as it was, though opening still says what's wrong and which copy
-/// there is; allowed again, it's put back.
+/// earlier save of the same vault so that it opens, as opening does, so it
+/// works while local vaults aren't allowed too (piece 6): a damaged vault
+/// here is never left with only deleting it. The damaged file is kept each
+/// time, and the vault then opens, read-only.
 #[test]
-fn choosing_an_earlier_copy_is_refused_with_its_folder_as_it_was() {
+fn choosing_an_earlier_copy_still_works_while_local_vaults_arent_allowed() {
     let mut here = here();
     let dir = here.dir();
     here.vault().lock();
-    let mut damaged = fs::read(dir.join("vault")).unwrap();
-    let last = damaged.len() - 1;
-    damaged[last] ^= 1;
-    fs::write(dir.join("vault"), &damaged).unwrap();
-    let before = snapshot(&dir);
-    for (policy, why) in not_allowed() {
+    for (at, (policy, why)) in not_allowed().into_iter().enumerate() {
         set(policy.clone());
+        let mut damaged = fs::read(dir.join("vault")).unwrap();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        // A new file in its place, the damage this save's alone: once a
+        // copy is put back, `vault` can be a second name for `previous-1`
+        // (a hard link), which writing over it in place would damage too.
+        fs::remove_file(dir.join("vault")).unwrap();
+        fs::write(dir.join("vault"), &damaged).unwrap();
         assert!(
             matches!(
                 here.vault().unlock(&typed("composed")),
@@ -379,17 +383,19 @@ fn choosing_an_earlier_copy_is_refused_with_its_folder_as_it_was() {
             ),
             "{policy:?}"
         );
+        let (_, kept_as) = here.vault().use_previous().unwrap();
+        let kept_as = kept_as.unwrap();
+        assert_eq!(kept_as, format!("damaged-{}", at + 1), "{policy:?}");
+        assert_eq!(fs::read(dir.join(&kept_as)).unwrap(), damaged);
+        here.vault().unlock(&typed("composed")).unwrap();
+        // Read-only, as a vault here is while they aren't allowed.
         assert_eq!(
-            here.vault().use_previous(),
+            here.vault().save(None, &login("New", "pw")).map(drop),
             Err(off(why, true)),
             "{policy:?}"
         );
-        assert_eq!(snapshot(&dir), before, "{policy:?}");
+        here.vault().lock();
     }
-    set(Policy::default());
-    let (_, kept_as) = here.vault().use_previous().unwrap();
-    assert_eq!(kept_as.as_deref(), Some("damaged-1"));
-    here.vault().unlock(&typed("composed")).unwrap();
 }
 
 #[test]
