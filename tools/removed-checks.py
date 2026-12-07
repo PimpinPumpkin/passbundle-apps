@@ -2,8 +2,10 @@
 """Removed checks for piece 8 (local vault PINs and biometrics), on the
 removed-checks branch only, never for merging: takes out each new check in
 the core in turn, runs the tests that should catch it, and puts it back.
-`removed-checks.py SHARD SHARDS` runs every SHARDS-th one from SHARD (1 up),
-from the core's folder, and writes the rows to the job's summary."""
+`removed-checks.py SHARD SHARDS` runs every SHARDS-th one of `AGAIN` from
+SHARD (1 up), from the core's folder, and writes the rows to the job's
+summary. The first run's table had every other row; these are the rows its
+third shard didn't reach (apt-get timed out), and the two with new tests."""
 import os
 import subprocess
 import sys
@@ -170,7 +172,7 @@ M = [
      "        Some(vault) => json!({ \"ok\": true, \"due\": vault.remembered_due() }),",
      "        Some(_) => json!({ \"ok\": true }),", WALK),
     ("a local refusal says useMasterPassword", F,
-     "        LocalError::UseMasterPassword { .. } => answer[\"useMasterPassword\"] = json!(true),\n", "", PIN),
+     "        LocalError::UseMasterPassword { .. } => answer[\"useMasterPassword\"] = json!(true),\n", "", WALK),
 ]
 
 
@@ -183,10 +185,12 @@ def run(test):
     return r.returncode, failed, out
 
 
+AGAIN = [3, 14, 18, 25, 36, 47, 55]
 shard, shards = int(sys.argv[1]), int(sys.argv[2])
+mine = AGAIN[shard - 1::shards]
 rows = []
 for i, (what, path, old, new, test) in enumerate(M, start=1):
-    if (i - shard) % shards != 0:
+    if i not in mine:
         continue
     full = os.path.join(CORE, path)
     src = open(full, encoding="utf-8").read()

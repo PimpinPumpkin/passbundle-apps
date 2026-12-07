@@ -106,11 +106,11 @@ jobs:
   # table): each new check in the core taken out in turn, with the tests
   # that should catch it, split over shards. This branch only.
   removed-checks:
-    name: Removed checks (core, shard ${{ matrix.shard }} of 11)
+    name: Removed checks (core, shard ${{ matrix.shard }} of 7)
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -141,7 +141,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           export PB_TEST_AGENT="$GITHUB_WORKSPACE/agent/target/debug/passbundle-agent"
-          python3 ../tools/removed-checks.py ${{ matrix.shard }} 11
+          python3 ../tools/removed-checks.py ${{ matrix.shard }} 7
   real-browsers:
     # Importing from real browsers (browsers/tests/real_browsers.rs): the
     # runner's own Chrome and Firefox each save made-up passwords
@@ -840,7 +840,7 @@ jobs:
               echo "MUTATION $m: the tests passed"
             else
               echo "MUTATION $m: a test failed"
-              grep -E -- '--- |FAILED|Never showed up|Expected:|Actual:' "$RUNNER_TEMP/mutation-$m.txt" | head -12
+              grep -E -- '\(failed\)|\[E\]|Never showed up|could not find|Expected:|Actual:' "$RUNNER_TEMP/mutation-$m.txt" | head -16
             fi
           done
       # The first screen, making a vault that stays on this computer, using
