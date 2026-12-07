@@ -631,7 +631,7 @@ Future<String?> saveSheet() async {
 /// whose file the core says isn't whole (`notWhole`, whatever password is
 /// typed) offers restoring a backup ([AccountsMenu.onRestore]), and its
 /// newest earlier copy that's whole, by its date, where the core has one
-/// (`previous`, `previousAt`): "Open the copy from <date>" puts it back
+/// (`previous`, `previousAt`): "Open the copy from" its date puts it back
 /// ([Core.localUsePrevious]), and it then opens with its master password.
 /// Where that isn't allowed, why, and neither is offered.
 class LocalUnlockScreen extends StatefulWidget {
@@ -699,7 +699,7 @@ class _LocalUnlockScreenState extends State<LocalUnlockScreen> {
     });
   }
 
-  /// "Open the copy from <date>": the core makes that copy the vault,
+  /// "Open the copy from" its date: the core makes that copy the vault,
   /// keeping the damaged file, and the vault then opens with its master
   /// password as usual. Never an older one: only the newest whole copy,
   /// which the core finds again as it does it.
